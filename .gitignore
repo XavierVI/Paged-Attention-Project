@@ -1,0 +1,9 @@
+.pixi/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+# raw benchmark output; commit curated plots/tables explicitly if wanted
+results/*
+!results/.gitkeep
+# HF weights cache
+checkpoints/
