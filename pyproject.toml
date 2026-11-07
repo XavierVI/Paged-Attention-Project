@@ -17,28 +17,28 @@ packages = ["src/paged_attn"]
 channels = ["conda-forge"]
 platforms = ["linux-64"]
 
-# RTX 5060 Ti is Blackwell (sm_120): needs CUDA >= 12.8 driver/toolkit
-[tool.pixi.system-requirements]
-cuda = "12.8"
-
 [tool.pixi.dependencies]
 python = "3.12.*"
 numpy = "*"
 pandas = "*"
 matplotlib = "*"
 pytest = "*"
-# nvcc + headers for writing our own CUDA kernels (torch cpp_extension / load_inline)
-cuda-nvcc = "12.8.*"
-cuda-cudart-dev = "12.8.*"
+# nvcc + headers for writing our own CUDA kernels (torch cpp_extension / load_inline);
+# kept on the same CUDA minor as the torch wheels so cpp_extension does not flag a mismatch
+cuda-nvcc = "13.4.*"
+cuda-cudart-dev = "13.4.*"
 ninja = "*"
 
 [tool.pixi.pypi-dependencies]
 paged-attn = { path = ".", editable = true }
-# torch wheels from the cu128 index ship sm_120 kernels (conda-forge builds are hit or miss for Blackwell)
-torch = { version = ">=2.7", index = "https://download.pytorch.org/whl/cu128" }
+# torch wheels from the cu134 index ship sm_120 kernels (conda-forge builds are hit or miss for Blackwell)
+torch = { version = ">=2.15", index = "https://download.pytorch.org/whl/cu134" }
 safetensors = "*"
 huggingface-hub = "*"
 
 [tool.pixi.tasks]
 check-env = "python scripts/check_env.py"
 test = "pytest -q tests"
+
+[target.linux-64.dependencies]
+cuda = "13.4"

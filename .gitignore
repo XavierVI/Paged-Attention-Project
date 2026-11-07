@@ -7,3 +7,6 @@ results/*
 !results/.gitkeep
 # HF weights cache
 checkpoints/
+# pixi environments
+.pixi/*
+!.pixi/config.toml
