@@ -10,7 +10,7 @@ pixi run check-env   # confirms torch sees sm_120, SDPA runs, nvcc present
 pixi run test
 ```
 
-Stack: Python 3.12, torch (cu128 wheels, which include sm_120), Triton, conda-forge `cuda-nvcc` 12.8 for custom kernels. On a machine without the NVIDIA driver, `CONDA_OVERRIDE_CUDA=12.8 pixi install` gets past the virtual-package check.
+Stack: Python 3.12, torch (cu134 wheels, which include sm_120), Triton, conda-forge `cuda-nvcc` 13.4 for custom kernels. On a machine without the NVIDIA driver, `CONDA_OVERRIDE_CUDA=13.4 pixi install` gets past the virtual-package check.
 
 ## Layout
 

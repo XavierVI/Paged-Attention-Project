@@ -38,6 +38,7 @@ huggingface-hub = "*"
 
 [tool.pixi.tasks]
 check-env = "python scripts/check_env.py"
+demo = "python scripts/demo_paged_generate.py"
 test = "pytest -q tests"
 
 [target.linux-64.dependencies]
