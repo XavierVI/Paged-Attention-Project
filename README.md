@@ -26,19 +26,18 @@ tests/        correctness: kernels vs reference, model vs HF logits
 ```
 
 ## Models
+This project uses a custom transformer with a similar shape as Llama models. Each forward pass on these models is takes roughly 22 KiB to 32 KiB of memory in the KV cache.
 
-Llama-shaped, small enough to leave real KV headroom on 16 GB (see `model/config.py`):
-
-| model | weights (fp16) | KV / token |
+| model | weights (fp16) | KV cache memory / token |
 |---|---|---|
 | TinyLlama-1.1B | ~2.2 GB | 22 KiB |
 | Llama-3.2-1B | ~2.5 GB | 32 KiB |
 
-Random weights are fine for perf numbers. Real weights (via safetensors) are only for checking correctness against HF.
+The models only have random weights and are never trained. Real weights (via safetensors) are only for checking correctness against HuggingFace.
+
 
 ## Experiments
-
-Each one maps to a claim in the paper.
+The experiments test different policies for request scheduling and KV caching.
 
 | # | Question | What we measure | Paper ref |
 |---|---|---|---|
@@ -51,9 +50,4 @@ Each one maps to a claim in the paper.
 
 Decode attention is memory-bound, so for #2 the main metric is effective bandwidth (`bytes of KV read / kernel time`) rather than FLOPs.
 
-## Build order
 
-1. Transformer + contiguous KV cache, logits match HF.
-2. Block allocator + block tables, paged cache with a pure-PyTorch gather (correctness only).
-3. Paged decode kernel in Triton, tested against the reference → experiments 1–3.
-4. Scheduler with continuous batching + CoW → experiments 4–5.

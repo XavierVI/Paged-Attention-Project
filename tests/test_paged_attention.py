@@ -10,6 +10,13 @@ NUM_HEADS = NUM_KV_HEADS * GROUP_SIZE
 
 
 def make_cache(block_size: int, num_blocks: int = 16) -> PagedKVCache:
+    """
+    Builds a two-layer float32 cache on the test device.
+
+    @param block_size: Tokens per block.
+    @param num_blocks: Blocks in the pool.
+    @return: Cache sized for the head geometry these tests share.
+    """
     return PagedKVCache(
         num_layers=2,
         num_blocks=num_blocks,
@@ -22,6 +29,16 @@ def make_cache(block_size: int, num_blocks: int = 16) -> PagedKVCache:
 
 
 def fill_sequence(cache, allocator, layer_index, length):
+    """
+    Appends `length` random tokens of keys and values to a fresh sequence.
+
+    @param cache: Cache to write into.
+    @param allocator: Pool the new sequence allocates from.
+    @param layer_index: Layer to write.
+    @param length: Tokens to write.
+    @return: The sequence's block table and the raw keys and values written, each of
+        shape (length, num_kv_heads, head_dim) in position order.
+    """
     """Append `length` random KV tokens to a fresh sequence; return its table and the raw KV."""
     table = BlockTable(allocator)
     slots = torch.tensor(table.append_tokens(length), device=DEVICE)
@@ -32,6 +49,7 @@ def fill_sequence(cache, allocator, layer_index, length):
 
 
 def test_write_then_gather_roundtrips_in_logical_order():
+    """Keys and values read back in logical order despite physically scattered blocks."""
     block_size = 4
     cache = make_cache(block_size)
     allocator = BlockAllocator(num_blocks=cache.num_blocks, block_size=block_size)
@@ -45,6 +63,7 @@ def test_write_then_gather_roundtrips_in_logical_order():
 
 
 def test_paged_decode_matches_dense_attention():
+    """Paged decode over a partially filled last block matches dense attention."""
     block_size = 4
     cache = make_cache(block_size)
     allocator = BlockAllocator(num_blocks=cache.num_blocks, block_size=block_size)
@@ -60,6 +79,7 @@ def test_paged_decode_matches_dense_attention():
 
 
 def test_batched_decode_masks_padding_per_sequence():
+    """Each row of a mixed-length decode batch matches that sequence attended alone."""
     block_size = 2
     cache = make_cache(block_size, num_blocks=32)
     allocator = BlockAllocator(num_blocks=cache.num_blocks, block_size=block_size)
@@ -77,6 +97,7 @@ def test_batched_decode_masks_padding_per_sequence():
 
 
 def test_dense_attention_causal_offset_ignores_future_keys():
+    """A chunk starting partway through a sequence masks keys past each query position."""
     keys = torch.randn(5, NUM_KV_HEADS, HEAD_DIM, device=DEVICE)
     values = torch.randn(5, NUM_KV_HEADS, HEAD_DIM, device=DEVICE)
     query = torch.randn(2, NUM_HEADS, HEAD_DIM, device=DEVICE)

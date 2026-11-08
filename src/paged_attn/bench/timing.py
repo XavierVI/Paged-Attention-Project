@@ -7,6 +7,12 @@ import torch
 
 @dataclass
 class TimingResult:
+    """
+    Latency percentiles from one timing run, all in milliseconds.
+
+    `samples_ms` holds every timed iteration, sorted ascending.
+    """
+
     median_ms: float
     p10_ms: float
     p90_ms: float

@@ -15,17 +15,37 @@ TINY_CONFIG = ModelConfig(
 
 
 def build_model():
+    """
+    Builds the tiny float32 test model with a fixed seed.
+
+    @return: Model in eval mode on the test device.
+    """
     torch.manual_seed(0)
     model = PagedTransformer(TINY_CONFIG).to(DEVICE).to(torch.float32).eval()
     return model
 
 
 def new_cache_and_allocator(model):
+    """
+    Pairs a fresh cache with an allocator over the same pool geometry.
+
+    @param model: Model whose head geometry the cache must match.
+    @return: Cache and the allocator that rents out its blocks.
+    """
     cache = model.new_cache(num_blocks=16, block_size=BLOCK_SIZE, dtype=torch.float32, device=DEVICE)
     return cache, BlockAllocator(num_blocks=cache.num_blocks, block_size=BLOCK_SIZE)
 
 
 def prefill(model, cache, table, token_ids):
+    """
+    Runs one prefill chunk for a sequence, extending whatever it already holds.
+
+    @param model: Model to run.
+    @param cache: Cache to write into.
+    @param table: The sequence's block table, grown by this call.
+    @param token_ids: Tokens of this chunk, in order.
+    @return: Hidden states of shape (len(token_ids), hidden_size).
+    """
     """Run one prefill chunk for a sequence and return hidden states for those tokens."""
     past_length = table.num_tokens
     table.append_tokens(len(token_ids))
@@ -36,6 +56,15 @@ def prefill(model, cache, table, token_ids):
 
 
 def decode_step(model, cache, tables, token_ids):
+    """
+    Advances every given sequence by one token in a single batched step.
+
+    @param model: Model to run.
+    @param cache: Cache to write into.
+    @param tables: Block table per sequence, in batch order.
+    @param token_ids: Token to feed each sequence, in the same order as `tables`.
+    @return: Hidden states of shape (len(tables), hidden_size).
+    """
     """Advance each sequence in `tables` by one token; returns hidden states [num_sequences, hidden]."""
     write_slots = torch.tensor(
         [table.append_tokens(1)[0] for table in tables], device=DEVICE
@@ -47,6 +76,7 @@ def decode_step(model, cache, tables, token_ids):
 
 
 def test_incremental_decode_matches_full_prefill():
+    """Decoding token by token reproduces a single prefill of the whole sequence."""
     model = build_model()
     token_ids = torch.randint(0, TINY_CONFIG.vocab_size, (13,)).tolist()
 
@@ -64,6 +94,7 @@ def test_incremental_decode_matches_full_prefill():
 
 
 def test_chunked_prefill_matches_single_prefill():
+    """Two prefill chunks reproduce a single prefill of the whole sequence."""
     model = build_model()
     token_ids = torch.randint(0, TINY_CONFIG.vocab_size, (13,)).tolist()
 
@@ -79,6 +110,7 @@ def test_chunked_prefill_matches_single_prefill():
 
 
 def test_batched_decode_is_independent_of_batch_composition():
+    """A sequence decodes identically whether batched with others or run alone."""
     model = build_model()
     prompts = [
         torch.randint(0, TINY_CONFIG.vocab_size, (9,)).tolist(),

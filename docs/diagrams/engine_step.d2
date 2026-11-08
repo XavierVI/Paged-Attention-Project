@@ -1,0 +1,58 @@
+# One iteration of InferenceEngine.step(). Every running request advances exactly one token.
+direction: down
+
+start: "step()" {
+  shape: oval
+  style.fill: "#f4f4f4"
+}
+
+admit_gate: "policy.admits_continuously\nor running is empty?" {
+  shape: diamond
+  style.fill: "#eef6ff"
+}
+
+admit: "admit_waiting_requests()" {
+  style.fill: "#eef6ff"
+  order: "order_waiting_requests(arrived)\nFCFS or shortest-job-first"
+  loop: "for each candidate:\nstop if batch is full\nprefill_request() -> RUNNING"
+  stop: "OutOfBlocksError:\nstop admitting, retry next step\n(no preemption on admission)"
+  order -> loop
+  loop -> stop: "pool full"
+}
+
+decode: "decode_running_requests()" {
+  style.fill: "#f2fff2"
+  fit: "preempt_until_step_fits()"
+  demand: "blocks_needed =\ncount of running requests whose\nnum_tokens % block_size == 0"
+  check: "blocks_needed <=\nnum_free_blocks?" {
+    shape: diamond
+  }
+  evict: "policy.select_preemption_victim()\nfree blocks, state -> WAITING,\nkeep generated tokens"
+  append: "append_tokens(1) per request\n-> write_slots"
+  forward: "one batched decode forward\nbuild_slot_table + DecodeInput"
+  sample: "greedy argmax -> append token,\nrecord token_steps"
+  retire: "is_finished?\nfree blocks, state -> FINISHED"
+
+  fit -> demand -> check
+  check -> evict: "no"
+  evict -> demand: "recheck"
+  check -> append: "yes"
+  append -> forward -> sample -> retire
+}
+
+sample_stats: "record kv utilization,\nrunning batch size,\nstep_index += 1" {
+  style.fill: "#f4f4f4"
+}
+
+guard: "running has 1 request\nand still does not fit\n-> RuntimeError: pool too small" {
+  style.fill: "#ffecec"
+  style.stroke: "#cc4444"
+}
+
+start -> admit_gate
+admit_gate -> admit.order: "yes"
+admit_gate -> decode.fit: "no (static baseline mid-batch)"
+admit.loop -> decode.fit
+admit.stop -> decode.fit
+decode.retire -> sample_stats
+decode.check -> guard: "cannot free enough"

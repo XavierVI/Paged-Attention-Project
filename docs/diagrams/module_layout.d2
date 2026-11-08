@@ -1,0 +1,51 @@
+# Package layout and dependency direction. Arrows point from user to dependency.
+direction: right
+
+engine: "paged_attn.engine" {
+  style.fill: "#eef6ff"
+  engine_loop: "engine.py\nInferenceEngine\nadmit / decode / preempt"
+  policies: "policies.py\nSchedulingPolicy\nqueue order + victim rule"
+  request: "request.py\nRequest, RequestState"
+  engine_loop -> policies: "asks who to admit,\nwho to evict"
+  engine_loop -> request: "mutates state,\ntoken lists"
+  policies -> request: "reads prompt_length,\ncontext_length"
+}
+
+model: "paged_attn.model" {
+  style.fill: "#f2fff2"
+  transformer: "transformer.py\nPagedTransformer\nRMSNorm, RoPE, GQA, SwiGLU"
+  config: "config.py\nModelConfig\nTINYLLAMA_1B, LLAMA32_1B"
+  transformer -> config: "shape"
+}
+
+kernels: "paged_attn.kernels" {
+  style.fill: "#fff7e6"
+  attention: "paged_attention.py\ndense / paged prefill / paged decode"
+}
+
+kv_cache: "paged_attn.kv_cache" {
+  style.fill: "#fdeef6"
+  allocator: "block_allocator.py\nBlockAllocator, BlockTable"
+  cache: "paged_cache.py\nPagedKVCache, build_slot_table"
+  cache -> allocator: "slot indices come\nfrom block tables"
+}
+
+bench: "paged_attn.bench\ntiming.py\nCUDA-event percentiles" {
+  style.fill: "#f4f4f4"
+}
+
+entry_points: "entry points" {
+  style.fill: "#f4f4f4"
+  demo: "scripts/demo_paged_generate.py\nsingle batch, throughput"
+  sweep: "benchmarks/bench_scheduling.py\npolicy x KV budget sweep"
+  tests: "tests/\n18 correctness tests"
+}
+
+engine.engine_loop -> model.transformer: "prefill / decode forward"
+engine.engine_loop -> kv_cache.allocator: "allocate, free, preempt"
+engine.engine_loop -> kv_cache.cache: "build_slot_table"
+model.transformer -> kernels.attention: "per layer"
+kernels.attention -> kv_cache.cache: "write(), gather()"
+entry_points.demo -> model.transformer
+entry_points.sweep -> engine.engine_loop
+entry_points.tests -> engine.engine_loop

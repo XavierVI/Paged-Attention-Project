@@ -4,6 +4,7 @@ from paged_attn.kv_cache.block_allocator import BlockAllocator, BlockTable, OutO
 
 
 def test_sequence_grows_one_block_at_a_time():
+    """A sequence allocates a block only when its tokens cross a block boundary."""
     allocator = BlockAllocator(num_blocks=8, block_size=4)
     table = BlockTable(allocator)
 
@@ -19,6 +20,7 @@ def test_sequence_grows_one_block_at_a_time():
 
 
 def test_slot_indices_follow_logical_order():
+    """Logical token order is preserved even when another sequence takes the blocks in between."""
     allocator = BlockAllocator(num_blocks=4, block_size=2)
     first, second = BlockTable(allocator), BlockTable(allocator)
     # Interleaved growth gives the two sequences non-adjacent physical blocks.
@@ -36,6 +38,7 @@ def test_slot_indices_follow_logical_order():
 
 
 def test_failed_append_leaves_sequence_untouched():
+    """An append the pool cannot cover raises and changes neither the sequence nor the pool."""
     allocator = BlockAllocator(num_blocks=2, block_size=4)
     table = BlockTable(allocator)
     table.append_tokens(4)
@@ -47,6 +50,7 @@ def test_failed_append_leaves_sequence_untouched():
 
 
 def test_free_returns_blocks_to_the_pool():
+    """Freeing a table returns every block it held and empties the table."""
     allocator = BlockAllocator(num_blocks=4, block_size=2)
     table = BlockTable(allocator)
     table.append_tokens(4)

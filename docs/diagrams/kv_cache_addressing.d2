@@ -1,0 +1,51 @@
+# How a logical token index becomes a physical slot in the shared pool.
+direction: right
+
+logical: "Logical view: sequence A, 6 tokens" {
+  style.fill: "#f2fff2"
+  lb0: "logical block 0\ntokens 0,1,2,3"
+  lb1: "logical block 1\ntokens 4,5 + 2 unused\n(tail waste)"
+}
+
+table: "BlockTable(A)\nblock_ids = [5, 2]\nnum_tokens = 6" {
+  style.fill: "#eef6ff"
+  e0: "entry 0 -> block 5"
+  e1: "entry 1 -> block 2"
+}
+
+pool: "Physical pool: PagedKVCache, block_size = 4" {
+  style.fill: "#fdeef6"
+  grid-rows: 1
+  b0: "block 0\nseq B"
+  b1: "block 1\nfree"
+  b2: "block 2\nA[4,5]"
+  b3: "block 3\nseq B"
+  b4: "block 4\nfree"
+  b5: "block 5\nA[0..3]"
+}
+
+formula: |md
+  **slot = block_ids[i // block_size] * block_size + i % block_size**
+
+  Token 4 of A: `block_ids[1] * 4 + 0` = `2 * 4` = slot 8.
+
+  Every read and write addresses the cache by this slot index, so a
+  sequence's tokens need not be physically adjacent. The only waste is
+  the unused tail of its last block -- no max-length reservation.
+| {
+  near: bottom-center
+  style.fill: "#ffffff"
+}
+
+tensors: "Cache tensors, per layer" {
+  style.fill: "#fff7e6"
+  blocked: "key_cache / value_cache\n(layers, blocks, block_size,\nkv_heads, head_dim)"
+  flat: "key_slots / value_slots\n(layers, blocks * block_size,\nkv_heads, head_dim)\nsame storage, flat view"
+  blocked -> flat: "view()"
+}
+
+logical.lb0 -> table.e0
+logical.lb1 -> table.e1
+table.e0 -> pool.b5: "slots 20-23"
+table.e1 -> pool.b2: "slots 8-9"
+pool -> tensors.flat: "index_copy_ / index_select\non the slot dimension"

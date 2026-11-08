@@ -1,0 +1,49 @@
+# Request states and the cache invariant that makes preemption cheap.
+direction: right
+
+waiting: "WAITING\nqueued, holds no blocks" {
+  style.fill: "#fff7e6"
+}
+running: "RUNNING\nholds a BlockTable,\nadvances one token per step" {
+  style.fill: "#f2fff2"
+}
+finished: "FINISHED\nblocks returned,\nfinish_step recorded" {
+  style.fill: "#eef6ff"
+}
+
+waiting -> running: "prefill_request()\ncache prompt + generated[:-1],\nsample first token if fresh" {
+  style.stroke: "#2e7d32"
+}
+running -> waiting: "preempt_request()\nfree blocks, +1 preemption,\ntokens kept" {
+  style.stroke: "#cc4444"
+}
+running -> finished: "retire_request()\nlen(generated) == max_new_tokens" {
+  style.stroke: "#1565c0"
+}
+
+invariant: |md
+  **Cache invariant**
+
+  The blocks hold `prompt_token_ids + generated_token_ids[:-1]`.
+  The newest sampled token is *pending*: it is written only on the
+  decode step that feeds it back in.
+
+  Consequences:
+
+  - Preemption is just `block_table.free()`. Nothing is saved.
+  - Re-admission re-prefills `cached_token_ids()`, which is exactly
+    the recomputed work the policy comparison measures.
+  - Output is unchanged by preemption (tested in
+    `test_preemption_does_not_change_generated_tokens`).
+| {
+  near: bottom-center
+  style.fill: "#ffffff"
+}
+
+recompute: "recomputed_token_count\ngrows by the whole context\non every re-admission" {
+  style.fill: "#ffecec"
+}
+
+running -> recompute: "cost of being a victim" {
+  style.stroke-dash: 3
+}

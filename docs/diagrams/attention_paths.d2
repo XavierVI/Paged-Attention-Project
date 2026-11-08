@@ -1,0 +1,42 @@
+# The two call shapes a layer can be invoked with, and what each reads.
+direction: down
+
+inputs: "PagedAttentionLayer.forward" {
+  style.fill: "#f2fff2"
+  proj: "q_proj / k_proj / v_proj\nhidden (num_tokens, hidden_size)"
+  rope: "RotaryEmbedding\nrotate by ABSOLUTE position\n(not batch offset)"
+  proj -> rope
+}
+
+write: "cache.write(layer, keys, values, slots)\npublish this step's KV before attending" {
+  style.fill: "#fdeef6"
+}
+
+prefill: "PrefillInput: one sequence" {
+  style.fill: "#fff7e6"
+  shape_in: "query (query_length, heads, head_dim)\nslot_indices covers the WHOLE context\npast_length = tokens cached before this chunk"
+  op: "paged_prefill_attention\ngather whole context -> dense_attention\ncausal, offset by past_length"
+  shape_in -> op
+}
+
+decode: "DecodeInput: batch of sequences" {
+  style.fill: "#eef6ff"
+  shape_in: "query (num_sequences, heads, head_dim)\nslot_table + valid_mask\n(num_sequences, max_context_length)"
+  op: "paged_decode_attention\ngather padded context by slot\nmask padding, no causal mask needed"
+  shape_in -> op
+}
+
+gqa: |md
+  **Grouped-query attention**
+
+  Query heads are folded into a group dimension per KV head
+  (`skgd,smkd->skgm`), so cached keys and values are never
+  duplicated to match the query head count.
+| {
+  near: bottom-center
+  style.fill: "#ffffff"
+}
+
+inputs.rope -> write
+write -> prefill.shape_in: "if attention_input.is_prefill"
+write -> decode.shape_in: "otherwise"

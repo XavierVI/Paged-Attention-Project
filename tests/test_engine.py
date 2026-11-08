@@ -1,0 +1,139 @@
+"""Engine behaviour under memory pressure: every request finishes, nothing leaks, and
+preemption plus recompute changes only timing, never output.
+"""
+import torch
+
+from paged_attn.engine.engine import InferenceEngine
+from paged_attn.engine.policies import (
+    CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
+    CONTINUOUS_FCFS_LONGEST_CONTEXT,
+    STATIC_BATCHING,
+    select_last_admitted,
+    select_longest_context,
+)
+from paged_attn.engine.request import Request, RequestState
+from paged_attn.kv_cache.block_allocator import BlockAllocator
+from paged_attn.model.config import ModelConfig
+from paged_attn.model.transformer import PagedTransformer
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+BLOCK_SIZE = 4
+PROMPT_LENGTHS = [6, 8, 10, 12]
+MAX_NEW_TOKENS = 8
+TINY_CONFIG = ModelConfig(
+    vocab_size=97, hidden_size=64, num_layers=3, num_attention_heads=8,
+    num_kv_heads=2, intermediate_size=128, max_position_embeddings=64,
+)
+
+
+def build_engine(num_blocks, policy, max_batch_size=4, arrival_steps=None):
+    """
+    Builds a tiny engine with one request per entry in `PROMPT_LENGTHS`.
+
+    @param num_blocks: Blocks in the pool, the knob that creates memory pressure.
+    @param policy: Scheduling policy to run under.
+    @param max_batch_size: Concurrency cap.
+    @param arrival_steps: Arrival step per request, defaulting to all arriving at step zero.
+    @return: Engine with its requests already queued.
+    """
+    torch.manual_seed(0)
+    model = PagedTransformer(TINY_CONFIG).to(DEVICE).to(torch.float32).eval()
+    cache = model.new_cache(num_blocks, BLOCK_SIZE, torch.float32, DEVICE)
+    allocator = BlockAllocator(num_blocks=num_blocks, block_size=BLOCK_SIZE)
+    engine = InferenceEngine(model, cache, allocator, policy, max_batch_size)
+
+    generator = torch.Generator().manual_seed(1)
+    for request_id, prompt_length in enumerate(PROMPT_LENGTHS):
+        prompt = torch.randint(
+            0, TINY_CONFIG.vocab_size, (prompt_length,), generator=generator
+        ).tolist()
+        engine.add_request(
+            Request(
+                request_id=request_id,
+                prompt_token_ids=prompt,
+                max_new_tokens=MAX_NEW_TOKENS,
+                arrival_step=0 if arrival_steps is None else arrival_steps[request_id],
+            )
+        )
+    return engine
+
+
+def test_every_request_finishes_and_all_blocks_return():
+    """A roomy pool runs every request to its token budget and leaves the pool empty."""
+    engine = build_engine(num_blocks=64, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
+    summary = engine.run()
+
+    assert len(engine.finished) == len(PROMPT_LENGTHS)
+    assert all(request.state is RequestState.FINISHED for request in engine.finished)
+    assert all(
+        len(request.generated_token_ids) == MAX_NEW_TOKENS for request in engine.finished
+    )
+    assert engine.allocator.num_free_blocks == engine.allocator.num_blocks
+    assert summary["preemptions"] == 0
+    assert summary["generated_tokens"] == len(PROMPT_LENGTHS) * MAX_NEW_TOKENS
+
+
+def test_tight_pool_preempts_and_still_finishes():
+    """A pool too small for the whole batch forces preemption without losing requests."""
+    engine = build_engine(num_blocks=8, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
+    summary = engine.run()
+
+    assert summary["preemptions"] > 0
+    assert summary["recomputed_tokens"] > 0
+    assert len(engine.finished) == len(PROMPT_LENGTHS)
+    assert engine.allocator.num_free_blocks == engine.allocator.num_blocks
+
+
+def test_preemption_does_not_change_generated_tokens():
+    """Recompute restores a request exactly, so output matches an unpreempted run."""
+    roomy = build_engine(num_blocks=64, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
+    roomy.run()
+    tight = build_engine(num_blocks=8, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
+    tight.run()
+
+    assert tight.preemption_count > 0
+    roomy_tokens = {request.request_id: request.generated_token_ids for request in roomy.finished}
+    tight_tokens = {request.request_id: request.generated_token_ids for request in tight.finished}
+    assert roomy_tokens == tight_tokens
+
+
+def test_static_batching_admits_only_between_batches():
+    """The static baseline fills a batch and drains it before admitting again."""
+    engine = build_engine(num_blocks=64, policy=STATIC_BATCHING, max_batch_size=2)
+    engine.run()
+
+    admission_steps = sorted({request.admission_step for request in engine.finished})
+    assert len(admission_steps) == 2  # four requests, two at a time
+    # No request is admitted while an earlier batch is still generating.
+    first_batch_finish = max(
+        request.finish_step
+        for request in engine.finished
+        if request.admission_step == admission_steps[0]
+    )
+    assert admission_steps[1] > first_batch_finish
+
+
+def test_requests_wait_for_their_arrival_step():
+    """A request that arrives later is not admitted before its arrival step."""
+    engine = build_engine(
+        num_blocks=64,
+        policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
+        arrival_steps=[0, 0, 5, 5],
+    )
+    engine.run()
+
+    for request in engine.finished:
+        assert request.admission_step >= request.arrival_step
+
+
+def test_victim_rules_pick_the_sequences_they_name():
+    """Last-come-first-served picks the newest admission; longest-context picks the biggest."""
+    engine = build_engine(num_blocks=64, policy=CONTINUOUS_FCFS_LONGEST_CONTEXT)
+    engine.step()  # admits every request, so contexts differ by prompt length
+
+    newest = select_last_admitted(engine.running)
+    longest = select_longest_context(engine.running)
+    assert newest.admission_step == max(
+        request.admission_step for request in engine.running
+    )
+    assert longest.context_length == max(request.context_length for request in engine.running)

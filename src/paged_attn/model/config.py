@@ -3,6 +3,14 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ModelConfig:
+    """
+    Shape of one Llama-style decoder, matching the public checkpoints so real weights can
+    be loaded against it.
+
+    `max_position_embeddings` bounds the rotary tables, and `num_kv_heads` below
+    `num_attention_heads` means grouped-query attention.
+    """
+
     vocab_size: int
     hidden_size: int
     num_layers: int
@@ -15,6 +23,11 @@ class ModelConfig:
 
     @property
     def head_dim(self) -> int:
+        """
+        Channels per attention head.
+
+        @return: Hidden size divided by the number of attention heads.
+        """
         return self.hidden_size // self.num_attention_heads
 
     def kv_bytes_per_token(self, dtype_bytes: int = 2) -> int:

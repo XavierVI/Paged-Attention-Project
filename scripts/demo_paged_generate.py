@@ -21,6 +21,8 @@ DTYPE = torch.float16
 
 
 def main() -> None:
+    """Prefills the demo prompts into one paged cache, decodes them together, and prints
+    decode throughput alongside block-pool occupancy."""
     config = TINYLLAMA_1B
     device = torch.device("cuda")
     torch.manual_seed(0)
@@ -34,7 +36,7 @@ def main() -> None:
     cache = model.new_cache(num_blocks, BLOCK_SIZE, DTYPE, device)
     allocator = BlockAllocator(num_blocks=num_blocks, block_size=BLOCK_SIZE)
     print(
-        f"model: {sum(p.numel() for p in model.parameters()) / 1e9:.2f}B params {DTYPE}\n"
+        f"model: {sum(parameter.numel() for parameter in model.parameters()) / 1e9:.2f}B params {DTYPE}\n"
         f"cache: {num_blocks} blocks x {BLOCK_SIZE} tokens = {cache.total_bytes / 1024**3:.2f} GiB, "
         f"{config.kv_bytes_per_token(DTYPE.itemsize) / 1024:.1f} KiB/token"
     )
