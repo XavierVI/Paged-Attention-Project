@@ -26,14 +26,14 @@ TINY_CONFIG = ModelConfig(
 )
 
 
-def build_engine(num_blocks, policy, max_batch_size=4, arrival_steps=None):
+def build_engine(num_blocks, policy, max_batch_size=4, arrival_times=None):
     """
     Builds a tiny engine with one request per entry in `PROMPT_LENGTHS`.
 
     @param num_blocks: Blocks in the pool, the knob that creates memory pressure.
     @param policy: Scheduling policy to run under.
     @param max_batch_size: Concurrency cap.
-    @param arrival_steps: Arrival step per request, defaulting to all arriving at step zero.
+    @param arrival_times: Arrival time in seconds per request, defaulting to all at zero.
     @return: Engine with its requests already queued.
     """
     torch.manual_seed(0)
@@ -52,7 +52,7 @@ def build_engine(num_blocks, policy, max_batch_size=4, arrival_steps=None):
                 request_id=request_id,
                 prompt_token_ids=prompt,
                 max_new_tokens=MAX_NEW_TOKENS,
-                arrival_step=0 if arrival_steps is None else arrival_steps[request_id],
+                arrival_time=0.0 if arrival_times is None else arrival_times[request_id],
             )
         )
     return engine
@@ -106,24 +106,27 @@ def test_static_batching_admits_only_between_batches():
     assert len(admission_steps) == 2  # four requests, two at a time
     # No request is admitted while an earlier batch is still generating.
     first_batch_finish = max(
-        request.finish_step
+        request.finish_time
         for request in engine.finished
         if request.admission_step == admission_steps[0]
     )
-    assert admission_steps[1] > first_batch_finish
+    assert engine.finished[-1].admission_time > first_batch_finish
 
 
-def test_requests_wait_for_their_arrival_step():
-    """A request that arrives later is not admitted before its arrival step."""
+def test_requests_wait_for_their_arrival_time():
+    """A request that arrives later is not admitted before its arrival time."""
     engine = build_engine(
         num_blocks=64,
         policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
-        arrival_steps=[0, 0, 5, 5],
+        arrival_times=[0.0, 0.0, 0.25, 0.25],
     )
     engine.run()
 
     for request in engine.finished:
-        assert request.admission_step >= request.arrival_step
+        assert request.admission_time >= request.arrival_time
+    # The late pair cannot have been admitted in the opening step.
+    late_admissions = [request.admission_step for request in engine.finished[-2:]]
+    assert min(late_admissions) > 0
 
 
 def test_victim_rules_pick_the_sequences_they_name():

@@ -36,8 +36,9 @@ bench: "paged_attn.bench\ntiming.py\nCUDA-event percentiles" {
 
 entry_points: "entry points" {
   style.fill: "#f4f4f4"
+  preprocess: "scripts/preprocess_trace.py\nShareGPT / Alpaca -> length pairs CSV\n(run once, output committed)"
   demo: "scripts/demo_paged_generate.py\nsingle batch, throughput"
-  sweep: "benchmarks/bench_scheduling.py\npolicy x KV budget sweep"
+  sweep: "benchmarks/bench_scheduling.py\npolicy x KV budget sweep\nPoisson arrivals, 3 seeds"
   tests: "tests/\n18 correctness tests"
 }
 
@@ -47,5 +48,6 @@ engine.engine_loop -> kv_cache.cache: "build_slot_table"
 model.transformer -> kernels.attention: "per layer"
 kernels.attention -> kv_cache.cache: "write(), gather()"
 entry_points.demo -> model.transformer
+entry_points.preprocess -> entry_points.sweep: "data/*_lengths.csv"
 entry_points.sweep -> engine.engine_loop
 entry_points.tests -> engine.engine_loop

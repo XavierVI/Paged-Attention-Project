@@ -1,13 +1,16 @@
-"""Sweeps KV pool size against scheduling policy on one fixed synthetic workload.
+"""Sweeps KV pool size against scheduling policy under an open-loop Poisson arrival process.
 
-The same requests, prompts, and arrival steps are replayed for every configuration, so
-differences in throughput and latency come only from the policy and the memory budget.
-Writes one row per run and one row per request to `results/`, and prints the run table.
+Request lengths are sampled from a real conversation trace, preprocessed into token-count
+pairs by `scripts/preprocess_trace.py`; arrivals are exponential inter-arrival times at a
+fixed rate in seconds. The same workload is replayed for every configuration and repeated
+over several seeds, so differences come from the policy and the memory budget rather than
+from one lucky draw. Writes one row per run and one row per request to `results/`.
 """
 from __future__ import annotations
 
 import csv
 import pathlib
+import random
 
 import torch
 
@@ -19,38 +22,67 @@ from paged_attn.model.config import TINYLLAMA_1B
 from paged_attn.model.transformer import PagedTransformer
 
 BLOCK_SIZE = 16
-POOL_SIZES_IN_BLOCKS = [48, 96, 192, 384]
+POOL_SIZES_IN_BLOCKS = [128, 256, 512]
 MAX_BATCH_SIZE = 8
-NUM_REQUESTS = 12
-PROMPT_LENGTH_RANGE = (128, 512)
-MAX_NEW_TOKENS = 48
-ARRIVAL_STEP_SPACING = 3
+NUM_REQUESTS = 16
+REQUEST_RATE_PER_SECOND = 4.0
+SEEDS = (0, 1, 2)
+# The trace tail runs to hundreds of thousands of tokens; cap both sides so a single
+# sequence fits the smallest pool and the model's rotary tables, and so the sweep finishes.
+MIN_TOKENS = 8
+MAX_PROMPT_TOKENS = 1024
+MAX_OUTPUT_TOKENS = 512
+TRACE_PATH = pathlib.Path("data/sharegpt_lengths.csv")
 DTYPE = torch.float16
 RESULTS_DIRECTORY = pathlib.Path("results")
 
 
-def build_workload() -> list[Request]:
+def load_length_pairs(path: pathlib.Path) -> list[tuple[int, int]]:
     """
-    Draws the fixed request set every configuration replays, staggering arrivals so the
-    queue, and therefore the admission policy, actually matters.
+    Reads the preprocessed trace and keeps the pairs this model and sweep can actually run.
 
-    @return: Fresh requests with seeded prompts, in request-identifier order.
+    @param path: CSV of prompt_length,output_length token counts.
+    @return: Usable (prompt_length, output_length) pairs.
     """
-    generator = torch.Generator().manual_seed(0)
+    with path.open() as handle:
+        pairs = [
+            (int(row["prompt_length"]), int(row["output_length"]))
+            for row in csv.DictReader(handle)
+        ]
+    return [
+        (prompt_length, output_length)
+        for prompt_length, output_length in pairs
+        if MIN_TOKENS <= prompt_length <= MAX_PROMPT_TOKENS
+        and MIN_TOKENS <= output_length <= MAX_OUTPUT_TOKENS
+    ]
+
+
+def build_workload(length_pairs: list[tuple[int, int]], seed: int) -> list[Request]:
+    """
+    Draws one workload: lengths sampled from the trace, arrivals from a Poisson process at
+    `REQUEST_RATE_PER_SECOND`. Prompt contents are random token identifiers, since the model
+    carries random weights and only the lengths affect memory or time.
+
+    @param length_pairs: Trace pairs to sample from.
+    @param seed: Seed fixing both the sampled lengths and the arrival times.
+    @return: Requests ordered by arrival, with arrival times in seconds from run start.
+    """
+    sampler = random.Random(seed)
+    token_generator = torch.Generator().manual_seed(seed)
     requests = []
+    arrival_time = 0.0
     for request_id in range(NUM_REQUESTS):
-        prompt_length = int(
-            torch.randint(*PROMPT_LENGTH_RANGE, (1,), generator=generator).item()
-        )
+        prompt_length, output_length = sampler.choice(length_pairs)
+        arrival_time += sampler.expovariate(REQUEST_RATE_PER_SECOND)
         prompt = torch.randint(
-            0, TINYLLAMA_1B.vocab_size, (prompt_length,), generator=generator
+            0, TINYLLAMA_1B.vocab_size, (prompt_length,), generator=token_generator
         ).tolist()
         requests.append(
             Request(
                 request_id=request_id,
                 prompt_token_ids=prompt,
-                max_new_tokens=MAX_NEW_TOKENS,
-                arrival_step=request_id * ARRIVAL_STEP_SPACING,
+                max_new_tokens=output_length,
+                arrival_time=arrival_time,
             )
         )
     return requests
@@ -61,6 +93,7 @@ def run_configuration(
     cache,
     policy: SchedulingPolicy,
     num_blocks: int,
+    workload: list[Request],
 ) -> tuple[dict, list[dict]]:
     """
     Replays the workload once under one policy and pool size. The cache is sized for the
@@ -71,11 +104,12 @@ def run_configuration(
     @param cache: Cache sized for at least `num_blocks` blocks.
     @param policy: Scheduling policy under test.
     @param num_blocks: Blocks the allocator may hand out, the KV memory budget.
+    @param workload: Requests to replay, freshly built so no state carries between runs.
     @return: Run summary row and the per-request rows.
     """
     allocator = BlockAllocator(num_blocks=num_blocks, block_size=BLOCK_SIZE)
     engine = InferenceEngine(model, cache, allocator, policy, MAX_BATCH_SIZE)
-    for request in build_workload():
+    for request in workload:
         engine.add_request(request)
 
     summary = engine.run()
@@ -105,23 +139,35 @@ def main() -> None:
     cache = model.new_cache(max(POOL_SIZES_IN_BLOCKS), BLOCK_SIZE, DTYPE, device)
     bytes_per_block = BLOCK_SIZE * TINYLLAMA_1B.kv_bytes_per_token(DTYPE.itemsize)
 
+    length_pairs = load_length_pairs(TRACE_PATH)
+    print(
+        f"trace: {TRACE_PATH}, {len(length_pairs)} usable pairs, "
+        f"{NUM_REQUESTS} requests at {REQUEST_RATE_PER_SECOND} req/s, seeds {SEEDS}"
+    )
+
     summary_rows, request_rows = [], []
     for num_blocks in POOL_SIZES_IN_BLOCKS:
         for policy in ALL_POLICIES:
-            summary, requests = run_configuration(model, cache, policy, num_blocks)
-            summary["kv_budget_mib"] = num_blocks * bytes_per_block / 1024**2
-            summary_rows.append(summary)
-            request_rows.extend(requests)
-            print(
-                f"{policy.name:24s} {num_blocks:4d} blocks "
-                f"({summary['kv_budget_mib']:6.0f} MiB)  "
-                f"{summary['steps']:4d} steps  "
-                f"{summary['tokens_per_second']:7.1f} tok/s  "
-                f"preempt {summary['preemptions']:3d}  "
-                f"recompute {summary['recomputed_tokens']:6d}  "
-                f"batch {summary['mean_running_batch']:4.1f}  "
-                f"kv {summary['mean_kv_utilization']:5.1%}"
-            )
+            for seed in SEEDS:
+                summary, requests = run_configuration(
+                    model, cache, policy, num_blocks, build_workload(length_pairs, seed)
+                )
+                summary["kv_budget_mib"] = num_blocks * bytes_per_block / 1024**2
+                summary["seed"] = seed
+                summary["request_rate_per_second"] = REQUEST_RATE_PER_SECOND
+                summary_rows.append(summary)
+                for row in requests:
+                    row["seed"] = seed
+                request_rows.extend(requests)
+                print(
+                    f"{policy.name:32s} {num_blocks:5d} blocks "
+                    f"({summary['kv_budget_mib']:6.0f} MiB) seed {seed}  "
+                    f"{summary['tokens_per_second']:7.1f} tok/s  "
+                    f"preempt {summary['preemptions']:3d}  "
+                    f"recompute {summary['recomputed_tokens']:6d}  "
+                    f"batch {summary['mean_running_batch']:4.1f}  "
+                    f"kv {summary['mean_kv_utilization']:5.1%}"
+                )
 
     RESULTS_DIRECTORY.mkdir(exist_ok=True)
     write_csv(RESULTS_DIRECTORY / "scheduling_runs.csv", summary_rows)

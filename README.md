@@ -49,5 +49,3 @@ The experiments test different policies for request scheduling and KV caching.
 | 6 | (stretch) Swap vs recompute on preemption | Latency of each path vs block size | Fig 19 |
 
 Decode attention is memory-bound, so for #2 the main metric is effective bandwidth (`bytes of KV read / kernel time`) rather than FLOPs.
-
-

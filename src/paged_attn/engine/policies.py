@@ -17,20 +17,21 @@ def order_by_arrival(requests: list[Request]) -> list[Request]:
     Orders the waiting queue first-come-first-served.
 
     @param requests: Waiting requests, in any order.
-    @return: The same requests ordered by arrival step, then request identifier.
+    @return: The same requests ordered by arrival time, then request identifier.
     """
-    return sorted(requests, key=lambda request: (request.arrival_step, request.request_id))
+    return sorted(requests, key=lambda request: (request.arrival_time, request.request_id))
 
 
 def order_by_prompt_length(requests: list[Request]) -> list[Request]:
     """
-    Orders the waiting queue shortest-job-first, which trades head-of-line blocking for
-    unfairness to long prompts.
+    Orders the waiting queue shortest-prompt-first, which trades head-of-line blocking for
+    unfairness to long prompts. This orders by KV footprint, not by service time: true
+    shortest-job-first would need the output length, which is not knowable in advance.
 
     @param requests: Waiting requests, in any order.
-    @return: The same requests ordered by prompt length, then arrival step.
+    @return: The same requests ordered by prompt length, then arrival time.
     """
-    return sorted(requests, key=lambda request: (request.prompt_length, request.arrival_step))
+    return sorted(requests, key=lambda request: (request.prompt_length, request.arrival_time))
 
 
 def select_last_admitted(running: list[Request]) -> Request:
@@ -81,8 +82,8 @@ CONTINUOUS_FCFS_LONGEST_CONTEXT = SchedulingPolicy(
     order_waiting_requests=order_by_arrival,
     select_preemption_victim=select_longest_context,
 )
-CONTINUOUS_SHORTEST_JOB_FIRST = SchedulingPolicy(
-    name="continuous-sjf-lcfs",
+CONTINUOUS_SHORTEST_PROMPT_FIRST = SchedulingPolicy(
+    name="continuous-shortest-prompt-lcfs",
     order_waiting_requests=order_by_prompt_length,
     select_preemption_victim=select_last_admitted,
 )
@@ -96,6 +97,6 @@ STATIC_BATCHING = SchedulingPolicy(
 ALL_POLICIES = (
     CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
     CONTINUOUS_FCFS_LONGEST_CONTEXT,
-    CONTINUOUS_SHORTEST_JOB_FIRST,
+    CONTINUOUS_SHORTEST_PROMPT_FIRST,
     STATIC_BATCHING,
 )

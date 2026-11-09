@@ -12,5 +12,7 @@ checkpoints/
 !.pixi/config.toml
 .vscode/
 papers/
+*.csv
 *.svg
 *.png
+data/*

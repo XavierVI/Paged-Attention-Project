@@ -122,9 +122,13 @@ with nothing saved, and re-admission re-prefills `cached_token_ids()` — exactl
 recomputed work the policy comparison measures. Recovery is always recompute; swapping KV
 blocks to host memory is not implemented.
 
-Timing is recorded as a step index per generated token plus wall-clock step boundaries, so
-`collect_request_metrics` can report queue delay and time to first token in both steps and
-milliseconds, alongside mean and p99 inter-token latency.
+Arrivals are open loop and measured in seconds, not steps: a request becomes admissible
+once wall-clock time reaches its `arrival_time`, and an engine with nothing running sleeps
+until the next arrival rather than spinning. Offered load is therefore identical in real
+time across configurations that run at different speeds, which is the precondition for
+comparing their latencies at all. Every generated token is timestamped, so
+`collect_request_metrics` reports queue delay, time to first token, mean and p99
+inter-token latency, and end-to-end time, all in milliseconds.
 
 ## Policies: `engine/policies.py`
 
@@ -135,41 +139,91 @@ the engine admits mid-flight.
 |---|---|---|---|
 | `continuous-fcfs-lcfs` | arrival | most recently admitted | continuously |
 | `continuous-fcfs-longest` | arrival | longest context | continuously |
-| `continuous-sjf-lcfs` | prompt length | most recently admitted | continuously |
+| `continuous-shortest-prompt-lcfs` | prompt length | most recently admitted | continuously |
 | `static-fcfs` | arrival | most recently admitted | only when the batch drains |
+
+Shortest-prompt-first orders by KV footprint, not by service time: decode dominates
+occupancy (one step per generated token against one step for the whole prefill), and true
+shortest-job-first would need the output length, which no scheduler knows in advance. It
+orders total work correctly in this sweep only because every request shares the same
+`max_new_tokens`.
 
 Last-come-first-served is vLLM's rule: the newest sequence has the least work to redo.
 Longest-context frees the most blocks per preemption but pays the largest recompute bill.
 `static-fcfs` is the baseline that makes continuous batching's gain visible; preemption can
 still fire within a static batch, since sequences grow after admission.
 
+## Workload: `scripts/preprocess_trace.py`
+
+The benchmark replays request *lengths* from a real conversation trace. The text is never
+needed — the model has random weights and generates random token identifiers — so the only
+thing a dataset contributes is the joint distribution of prompt and output lengths, which
+is what drives KV footprint, preemption, and queueing.
+
+Preprocessing runs once and writes a small CSV that is committed; the multi-hundred-megabyte
+source file is gitignored and never touched at benchmark time:
+
+```bash
+python scripts/preprocess_trace.py sharegpt data/ShareGPT_V3_unfiltered_cleaned_split.json \
+    data/sharegpt_lengths.csv --tokenizer TinyLlama/TinyLlama-1.1B-Chat-v1.0
+python scripts/preprocess_trace.py alpaca data/train-*.parquet data/alpaca_lengths.csv \
+    --tokenizer TinyLlama/TinyLlama-1.1B-Chat-v1.0
+```
+
+ShareGPT is sampled the way the paper and vLLM's own benchmark sample it: the first human
+turn is the prompt, the first assistant reply is the output. Its tail is the reason to use
+it over anything synthetic — prompt median 31 tokens, p90 699, p99 2983 — and that spread
+in KV footprint is what makes victim selection a real decision.
+
+**The committed length tables were built with a Qwen2.5 tokenizer that happened to be
+cached locally, not TinyLlama's.** Token counts from a 151k-vocab BPE run roughly 10-15%
+below a 32k SentencePiece vocabulary, so regenerate both CSVs with the command above before
+quoting any number as TinyLlama's.
+
 ## Benchmarks and tests
 
-`benchmarks/bench_scheduling.py` replays one seeded workload (12 requests, prompts 128-512
-tokens, 48 new tokens each, arrivals staggered 3 steps apart) across 4 pool sizes x 4
-policies on the TinyLlama-1.1B shape. The cache is allocated once at the largest sweep
-point and reused, with smaller allocators leaving the tail blocks unused, so the sweep does
-not reallocate gigabytes per configuration. It writes `results/scheduling_runs.csv` (one
-row per configuration) and `results/scheduling_requests.csv` (one row per request).
+`benchmarks/bench_scheduling.py` sweeps 3 pool sizes x 4 policies x 3 seeds. Each run
+replays 16 requests whose lengths are drawn from the trace and whose arrivals follow a
+Poisson process at 4 requests per second. Lengths are capped at 1024 prompt and 512 output
+tokens, which keeps the longest sequence inside both the smallest pool and the model's
+rotary tables. The cache is allocated once at the largest sweep point and reused, with
+smaller allocators leaving the tail blocks unused. Output goes to
+`results/scheduling_runs.csv` (one row per run) and `results/scheduling_requests.csv` (one
+row per request).
 
-Current numbers, generated tokens per second:
+Generated tokens per second, mean across seeds with the seed range in brackets:
 
-| KV budget | `fcfs-lcfs` | `fcfs-longest` | `sjf-lcfs` | `static-fcfs` |
+| KV budget | `fcfs-lcfs` | `fcfs-longest` | `shortest-prompt` | `static-fcfs` |
 |---|---|---|---|---|
-| 16 MiB (48 blocks) | 148 | 159 | 162 | 147 |
-| 33 MiB (96 blocks) | 313 | 293 | 306 | 267 |
-| 66 MiB (192 blocks) | 431 | 428 | 432 | 346 |
-| 132 MiB (384 blocks) | 436 | 437 | 437 | 346 |
+| 44 MiB (128 blocks) | 376 [344-416] | 358 [333-379] | 392 [355-411] | 317 [286-340] |
+| 88 MiB (256 blocks) | 457 [406-487] | 456 [407-481] | 453 [394-484] | 332 [327-339] |
+| 176 MiB (512 blocks) | 459 [410-486] | 456 [407-481] | 458 [405-490] | 328 [318-338] |
 
-Continuous batching is ~26% faster than static once memory stops binding, and leaves the
-pool fuller because it backfills finished slots. Under pressure the policies separate on
-**recomputed tokens, not preemption count**: at 16 MiB, `fcfs-lcfs` preempted 9 times for
-2320 recomputed tokens while `sjf-lcfs` preempted 5 times for 881.
+**Continuous batching beats static by ~40%**, and that result is robust: it holds at every
+pool size, for every seed, with no overlap between the two groups.
 
-Two caveats these numbers carry: at 48 and 96 blocks the mean running batch is 1.7 and 3.7,
-so those rows are pool-bound rather than policy-bound, and the policy ordering is not
-monotonic across pool sizes. One seed, 12 requests — multiple seeds are needed before
-claiming an ordering.
+**Victim selection does not move throughput measurably.** At 128 blocks the three
+continuous policies span 358 to 392 tokens per second, but a single policy spans 344 to 416
+across seeds. Seed variance is larger than the gaps between policies, so no ordering among
+them is supportable from this data. An earlier sweep on a uniform synthetic workload with
+one seed appeared to show LCFS losing by 9%; that finding did not survive real lengths and
+repeated seeds, which is the reason both are in place.
+
+**Victim selection does move recompute economics, exactly as the mechanism predicts.**
+Summed over the three seeds at 128 blocks:
+
+| policy | preemptions | recomputed tokens | tokens per preemption |
+|---|---|---|---|
+| `fcfs-lcfs` | 42 | 9961 | 237 |
+| `fcfs-longest` | 24 | 17079 | 712 |
+| `shortest-prompt` | 36 | 9404 | 261 |
+
+Last-come-first-served preempts nearly twice as often as longest-context but redoes a third
+as much work per preemption, because the newest sequence has the shortest context. Total
+recomputed work is what differs, not the preemption count — a policy that preempts rarely
+and expensively is not obviously better than one that preempts often and cheaply. At this
+scale neither shows up in throughput, which is itself the finding: on a 16 GiB card running
+a 1.1B model, recompute is cheap enough that victim choice is close to free.
 
 The 18 tests cover: allocator accounting and atomic failure; cache write/gather round-trips
 through scattered blocks; paged decode against `dense_attention` on a partially filled

@@ -4,8 +4,12 @@ around a fixed block pool.
 Each step admits what the policy's queue order allows and the pool can hold, then decodes
 exactly one token for every running request. When the pool cannot cover the blocks that
 step needs, the policy names a victim, whose blocks are freed and whose tokens are
-recomputed when it is admitted again. Time is counted in steps, with wall-clock
-boundaries recorded alongside so latencies can be reported in seconds.
+recomputed when it is admitted again.
+
+Arrivals are open loop: a request becomes admissible when wall-clock time reaches its
+`arrival_time`, and an idle engine sleeps until the next one instead of spinning. Offered
+load is therefore held fixed in seconds across configurations that run at different
+speeds, which is what makes latency comparable between them.
 """
 from __future__ import annotations
 
@@ -72,7 +76,7 @@ class InferenceEngine:
         self.preemption_count = 0
         self.kv_utilization_samples: list[float] = []
         self.running_batch_sizes: list[int] = []
-        self.step_boundary_times: list[float] = []
+        self.run_start_time = 0.0
 
     def add_request(self, request: Request) -> None:
         """
@@ -90,19 +94,39 @@ class InferenceEngine:
 
     def run(self, max_steps: int = 100_000) -> dict:
         """
-        Steps until every request has finished, recording wall-clock step boundaries so the
-        per-request latencies can be reported in seconds.
+        Steps until every request has finished, sleeping through gaps where the engine has
+        nothing to run and the next arrival is still in the future.
 
         @param max_steps: Safety bound on iterations; exceeding it raises rather than hangs.
         @return: Run summary as produced by `summarize_run`.
         """
-        self.step_boundary_times = [time.perf_counter()]
+        self.run_start_time = time.perf_counter()
         while self.waiting or self.running:
             if self.step_index >= max_steps:
                 raise RuntimeError(f"exceeded {max_steps} steps with work outstanding")
+            self.wait_for_next_arrival()
             self.step()
-            self.step_boundary_times.append(time.perf_counter())
         return self.summarize_run()
+
+    def elapsed_seconds(self) -> float:
+        """
+        Time since the run began, the clock every arrival and latency is measured against.
+
+        @return: Seconds since `run` started.
+        """
+        return time.perf_counter() - self.run_start_time
+
+    def wait_for_next_arrival(self) -> None:
+        """
+        Sleeps out an idle gap. With nothing running and every queued request still in the
+        future, stepping would burn CPU without advancing anything; an engine that has
+        drained its queue early should simply wait for the load generator.
+        """
+        if self.running or not self.waiting:
+            return
+        delay = min(request.arrival_time for request in self.waiting) - self.elapsed_seconds()
+        if delay > 0:
+            time.sleep(delay)
 
     def step(self) -> None:
         """Runs one scheduler iteration: admit, then decode one token per running request."""
@@ -119,9 +143,8 @@ class InferenceEngine:
         cover another prefill, stopping at the first request that does not fit so a large
         prompt cannot be starved by repeatedly admitting smaller ones behind it.
         """
-        arrived_requests = [
-            request for request in self.waiting if request.arrival_step <= self.step_index
-        ]
+        now = self.elapsed_seconds()
+        arrived_requests = [request for request in self.waiting if request.arrival_time <= now]
         for request in self.policy.order_waiting_requests(arrived_requests):
             if len(self.running) >= self.max_batch_size:
                 return
@@ -155,12 +178,13 @@ class InferenceEngine:
             if not is_recompute:
                 first_token_id = int(self.model.compute_logits(hidden[-1:]).argmax(-1))
                 request.generated_token_ids.append(first_token_id)
-                request.token_steps.append(self.step_index)
+                request.token_times.append(self.elapsed_seconds())
 
         if is_recompute:
             request.recomputed_token_count += len(token_ids)
         request.block_table = block_table
         request.state = RequestState.RUNNING
+        request.admission_time = self.elapsed_seconds()
         request.admission_step = self.step_index
         self.waiting.remove(request)
         self.running.append(request)
@@ -195,9 +219,10 @@ class InferenceEngine:
             )
             next_token_ids = self.model.compute_logits(hidden).argmax(-1).tolist()
 
+        now = self.elapsed_seconds()
         for request, token_id in zip(self.running, next_token_ids):
             request.generated_token_ids.append(token_id)
-            request.token_steps.append(self.step_index)
+            request.token_times.append(now)
 
         for request in [request for request in self.running if request.is_finished]:
             self.retire_request(request)
@@ -247,32 +272,21 @@ class InferenceEngine:
         request.block_table.free()
         request.block_table = None
         request.state = RequestState.FINISHED
-        request.finish_step = self.step_index
+        request.finish_time = self.elapsed_seconds()
         self.running.remove(request)
         self.finished.append(request)
-
-    def time_at_step_boundary(self, step_index: int) -> float:
-        """
-        Wall-clock time at the start of a step, used to convert step indices to seconds.
-
-        @param step_index: Step whose start time is wanted; clamped to the recorded range.
-        @return: Seconds since the run began.
-        """
-        clamped = min(step_index, len(self.step_boundary_times) - 1)
-        return self.step_boundary_times[clamped] - self.step_boundary_times[0]
 
     def collect_request_metrics(self) -> list[dict]:
         """
         Builds the per-request rows the benchmark writes to CSV, one per finished request.
 
-        @return: Row per request with queue delay and time to first token in both steps and
-            seconds, inter-token latency statistics in milliseconds, preemption count, and
-            recomputed token count.
+        @return: Row per request with queue delay, time to first token, inter-token latency
+            statistics and end-to-end time in milliseconds, plus preemption and recomputed
+            token counts.
         """
         rows = []
         for request in sorted(self.finished, key=lambda finished: finished.request_id):
-            token_times = [self.time_at_step_boundary(step + 1) for step in request.token_steps]
-            arrival_time = self.time_at_step_boundary(request.arrival_step)
+            token_times = request.token_times
             inter_token_gaps_ms = sorted(
                 (later - earlier) * 1e3
                 for earlier, later in zip(token_times, token_times[1:])
@@ -280,13 +294,13 @@ class InferenceEngine:
             rows.append(
                 {
                     "policy": self.policy.name,
+                    "num_blocks": self.allocator.num_blocks,
                     "request_id": request.request_id,
                     "prompt_length": request.prompt_length,
                     "generated_tokens": len(request.generated_token_ids),
-                    "arrival_step": request.arrival_step,
-                    "queue_delay_steps": request.admission_step - request.arrival_step,
-                    "time_to_first_token_steps": request.token_steps[0] - request.arrival_step,
-                    "time_to_first_token_ms": (token_times[0] - arrival_time) * 1e3,
+                    "arrival_time_s": request.arrival_time,
+                    "queue_delay_ms": (request.admission_time - request.arrival_time) * 1e3,
+                    "time_to_first_token_ms": (token_times[0] - request.arrival_time) * 1e3,
                     "mean_inter_token_ms": (
                         sum(inter_token_gaps_ms) / len(inter_token_gaps_ms)
                         if inter_token_gaps_ms
@@ -295,9 +309,7 @@ class InferenceEngine:
                     "p99_inter_token_ms": (
                         percentile(inter_token_gaps_ms, 0.99) if inter_token_gaps_ms else 0.0
                     ),
-                    "end_to_end_ms": (
-                        self.time_at_step_boundary(request.finish_step + 1) - arrival_time
-                    ) * 1e3,
+                    "end_to_end_ms": (request.finish_time - request.arrival_time) * 1e3,
                     "preemptions": request.preemption_count,
                     "recomputed_tokens": request.recomputed_token_count,
                 }
@@ -312,7 +324,7 @@ class InferenceEngine:
             recompute totals, and mean and peak KV pool utilization.
         """
         generated_tokens = sum(len(request.generated_token_ids) for request in self.finished)
-        wall_seconds = self.time_at_step_boundary(self.step_index)
+        wall_seconds = self.elapsed_seconds()
         return {
             "policy": self.policy.name,
             "num_blocks": self.allocator.num_blocks,
@@ -323,6 +335,7 @@ class InferenceEngine:
             "wall_seconds": wall_seconds,
             "generated_tokens": generated_tokens,
             "tokens_per_second": generated_tokens / wall_seconds if wall_seconds else 0.0,
+            "requests_per_second": len(self.finished) / wall_seconds if wall_seconds else 0.0,
             "preemptions": self.preemption_count,
             "recomputed_tokens": sum(
                 request.recomputed_token_count for request in self.finished

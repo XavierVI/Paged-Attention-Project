@@ -25,25 +25,31 @@ class Request:
     last of `generated_token_ids`: the newest sampled token is written only on the decode
     step that feeds it back in. Preemption therefore just frees the block table, and
     re-admission recomputes exactly those cached tokens.
+
+    All times are seconds measured from the start of the run, so an open-loop arrival
+    process can be replayed against engines of different speeds. `admission_step` is kept
+    alongside `admission_time` because the last-come-first-served victim rule wants a
+    discrete admission order.
     """
 
     request_id: int
     prompt_token_ids: list[int]
     max_new_tokens: int
-    arrival_step: int
+    arrival_time: float
     state: RequestState = RequestState.WAITING
     block_table: BlockTable | None = None
     generated_token_ids: list[int] = field(default_factory=list)
-    token_steps: list[int] = field(default_factory=list)
+    token_times: list[float] = field(default_factory=list)
+    admission_time: float | None = None
     admission_step: int | None = None
-    finish_step: int | None = None
+    finish_time: float | None = None
     preemption_count: int = 0
     recomputed_token_count: int = 0
 
     @property
     def prompt_length(self) -> int:
         """
-        Tokens in the prompt, the quantity a shortest-job-first policy orders on.
+        Tokens in the prompt, the quantity a shortest-prompt-first policy orders on.
 
         @return: Length of the prompt in tokens.
         """

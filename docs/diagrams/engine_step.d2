@@ -13,7 +13,7 @@ admit_gate: "policy.admits_continuously\nor running is empty?" {
 
 admit: "admit_waiting_requests()" {
   style.fill: "#eef6ff"
-  order: "order_waiting_requests(arrived)\nFCFS or shortest-job-first"
+  order: "order_waiting_requests(arrived)\nFCFS or shortest-prompt-first"
   loop: "for each candidate:\nstop if batch is full\nprefill_request() -> RUNNING"
   stop: "OutOfBlocksError:\nstop admitting, retry next step\n(no preemption on admission)"
   order -> loop
@@ -30,7 +30,7 @@ decode: "decode_running_requests()" {
   evict: "policy.select_preemption_victim()\nfree blocks, state -> WAITING,\nkeep generated tokens"
   append: "append_tokens(1) per request\n-> write_slots"
   forward: "one batched decode forward\nbuild_slot_table + DecodeInput"
-  sample: "greedy argmax -> append token,\nrecord token_steps"
+  sample: "greedy argmax -> append token,\nrecord token_times"
   retire: "is_finished?\nfree blocks, state -> FINISHED"
 
   fit -> demand -> check
