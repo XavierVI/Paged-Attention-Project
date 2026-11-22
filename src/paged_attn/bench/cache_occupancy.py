@@ -13,6 +13,9 @@ reach them -- and slots at or above it are internal fragmentation from the momen
 are allocated. Keying off the state instead would call a contiguous reservation's dead
 tail "reserved" for the request's whole life and only relabel it on the single step the
 request spends in the finished state, which time-averages that waste close to zero.
+
+Every field is a raw measurement for one step. Nothing here is averaged, totalled or
+normalized: one row goes to the database per step, and every summary is a query.
 """
 from __future__ import annotations
 
@@ -24,39 +27,42 @@ from paged_attn.engine.request import Request, RequestState
 @dataclass(frozen=True)
 class CacheOccupancy:
     """
-    One time step's KV cache state, every field in bytes.
+    One time step's KV cache state. Byte fields are bytes, block fields are blocks, and
+    `elapsed_seconds` is seconds since the run began.
 
     `token_state_bytes`, `internal_fragmentation_bytes`, `reserved_bytes` and `free_bytes`
     partition `capacity_bytes`. `external_fragmentation_bytes` is a subset of `free_bytes`,
-    so it is not part of that partition.
+    so it is not part of that partition, and it is measured against
+    `minimum_pending_block_demand` rather than against the pool alone: with nothing queued
+    there is no demand to be short of, and it is recorded as zero.
+
+    `elapsed_seconds` is here so a reader can weight these samples by how long each step
+    actually took. Steps are not equal in duration -- a step that runs a prefill costs far
+    more than one that only decodes -- so a plain mean over rows is a per-iteration
+    average, not a per-second one.
     """
 
     step_index: int
+    elapsed_seconds: float
     capacity_bytes: int
     token_state_bytes: int
     internal_fragmentation_bytes: int
     reserved_bytes: int
     external_fragmentation_bytes: int
     free_bytes: int
+    used_blocks: int
+    free_blocks: int
+    minimum_pending_block_demand: int | None
     running_request_count: int
-    waiting_request_count: int
-
-    @property
-    def utilization(self) -> float:
-        """
-        Share of the pool holding live token state, which is the quantity the paper's
-        memory-efficiency claim is about.
-
-        @return: Token state bytes divided by capacity, in [0, 1].
-        """
-        return self.token_state_bytes / self.capacity_bytes
+    queued_request_count: int
 
 
 def measure_cache_occupancy(
     step_index: int,
+    elapsed_seconds: float,
     allocator,
     requests_holding_blocks: list[Request],
-    waiting_requests: list[Request],
+    queued_requests: list[Request],
     bytes_per_entry: int,
     minimum_pending_block_demand: int | None = None,
 ) -> CacheOccupancy:
@@ -65,18 +71,22 @@ def measure_cache_occupancy(
     slots, slots the write cursor has yet to reach, and slots it can never reach.
 
     @param step_index: Scheduler iteration this sample belongs to, zero based.
+    @param elapsed_seconds: Seconds since the run began, the clock this sample is stamped
+        with so rows can be weighted by step duration.
     @param allocator: Block pool, paged or contiguous. External fragmentation is read from
         `free_blocks_outside_runs_of` when the allocator provides it; a fixed-size pool
         does not, and reports zero.
     @param requests_holding_blocks: Requests whose block table is live, which is the
         engine's running list including any request that finished on this step. Each one
         must still carry the `max_new_tokens` its write cursor stops at.
-    @param waiting_requests: Queued requests, counted only for context in the row.
+    @param queued_requests: Requests that have arrived but are not yet admitted, which is
+        the queue depth this step. Requests whose arrival time is still in the future are
+        not queued and must not be passed here.
     @param bytes_per_entry: Bytes one token's keys and values occupy across all layers,
         the quantity `ModelConfig.kv_bytes_per_token` computes.
     @param minimum_pending_block_demand: Smallest contiguous run, in blocks, that some
-        pending request needs right now. None means no pending demand to measure against,
-        which is the only case for a fixed-size pool.
+        queued request needs right now. None means nothing is queued, so there is no
+        demand for free space to be too scattered to serve.
     @return: Occupancy for this step, all byte fields non-negative.
     """
     capacity_bytes = allocator.num_blocks * allocator.block_size * bytes_per_entry
@@ -108,6 +118,7 @@ def measure_cache_occupancy(
 
     return CacheOccupancy(
         step_index=step_index,
+        elapsed_seconds=elapsed_seconds,
         capacity_bytes=capacity_bytes,
         token_state_bytes=token_state_bytes,
         internal_fragmentation_bytes=internal_fragmentation_bytes,
@@ -117,8 +128,11 @@ def measure_cache_occupancy(
         - token_state_bytes
         - internal_fragmentation_bytes
         - reserved_bytes,
+        used_blocks=allocator.num_used_blocks,
+        free_blocks=allocator.num_free_blocks,
+        minimum_pending_block_demand=minimum_pending_block_demand,
         running_request_count=sum(
             1 for request in requests_holding_blocks if request.state is RequestState.RUNNING
         ),
-        waiting_request_count=len(waiting_requests),
+        queued_request_count=len(queued_requests),
     )

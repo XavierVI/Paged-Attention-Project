@@ -33,6 +33,7 @@ python-duckdb = "*"
 # trace preprocessing: tokenizer for faithful token counts, parquet reader for Alpaca
 tokenizers = "*"
 pyarrow = "*"
+ipykernel = ">=7.4.0,<8"
 
 [tool.pixi.pypi-dependencies]
 paged-attn = { path = ".", editable = true }

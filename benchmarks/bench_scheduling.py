@@ -5,6 +5,10 @@ pairs by `scripts/preprocess_trace.py`; arrivals are exponential inter-arrival t
 fixed rate in seconds. The same workload is replayed for every configuration and repeated
 over several seeds, so differences come from the policy and the memory budget rather than
 from one lucky draw. Writes one row per run and one row per request to `results/`.
+
+This is a policy sweep whose output is a table meant to be read directly, so it rolls each
+run up to one printed line here. The occupancy experiment does not: `scripts/run_experiment.py`
+stores every measurement at its own grain and leaves summarizing to the query.
 """
 from __future__ import annotations
 
@@ -105,7 +109,8 @@ def run_configuration(
     @param policy: Scheduling policy under test.
     @param num_blocks: Blocks the allocator may hand out, the KV memory budget.
     @param workload: Requests to replay, freshly built so no state carries between runs.
-    @return: Run summary row and the per-request rows.
+    @return: Run summary row and the per-request rows. The engine reports raw rows, so the
+        run-level throughput and totals in the summary are rolled up here.
     """
     allocator = BlockAllocator(num_blocks=num_blocks, block_size=BLOCK_SIZE)
     engine = InferenceEngine(model, cache, allocator, policy, MAX_BATCH_SIZE)
@@ -114,7 +119,33 @@ def run_configuration(
 
     summary = engine.run()
     torch.cuda.synchronize()
-    return summary, engine.collect_request_metrics()
+
+    request_rows = engine.collect_request_rows()
+    wall_seconds = summary["wall_seconds"]
+    generated_tokens = len(engine.collect_token_rows())
+    summary.update(
+        requests=len(request_rows),
+        generated_tokens=generated_tokens,
+        tokens_per_second=generated_tokens / wall_seconds if wall_seconds else 0.0,
+        preemptions=sum(row["preemptions"] for row in request_rows),
+        recomputed_tokens=sum(row["recomputed_tokens"] for row in request_rows),
+        mean_running_batch=(
+            sum(sample.running_request_count for sample in engine.occupancy_samples)
+            / len(engine.occupancy_samples)
+            if engine.occupancy_samples
+            else 0.0
+        ),
+        mean_token_state_share=(
+            sum(
+                sample.token_state_bytes / sample.capacity_bytes
+                for sample in engine.occupancy_samples
+            )
+            / len(engine.occupancy_samples)
+            if engine.occupancy_samples
+            else 0.0
+        ),
+    )
+    return summary, request_rows
 
 
 def write_csv(path: pathlib.Path, rows: list[dict]) -> None:
@@ -166,7 +197,7 @@ def main() -> None:
                     f"preempt {summary['preemptions']:3d}  "
                     f"recompute {summary['recomputed_tokens']:6d}  "
                     f"batch {summary['mean_running_batch']:4.1f}  "
-                    f"kv {summary['mean_kv_utilization']:5.1%}"
+                    f"token state {summary['mean_token_state_share']:5.1%}"
                 )
 
     RESULTS_DIRECTORY.mkdir(exist_ok=True)

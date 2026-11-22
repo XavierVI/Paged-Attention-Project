@@ -26,19 +26,6 @@ from paged_attn.kv_cache.paged_cache import PagedKVCache, build_slot_table
 from paged_attn.model.transformer import DecodeInput, PagedTransformer, PrefillInput
 
 
-def percentile(sorted_values: list[float], fraction: float) -> float:
-    """
-    Reads a percentile off an already sorted list by nearest rank, which avoids pulling in
-    an interpolation convention that would be noise at these sample counts.
-
-    @param sorted_values: Values sorted ascending; must be non-empty.
-    @param fraction: Percentile position in [0, 1], for example 0.99.
-    @return: The value at that rank.
-    """
-    index = min(len(sorted_values) - 1, int(fraction * (len(sorted_values) - 1) + 0.5))
-    return sorted_values[index]
-
-
 class InferenceEngine:
     """
     Continuous-batching engine over one KV cache, parameterized by a scheduling policy and
@@ -89,8 +76,6 @@ class InferenceEngine:
         self.finished: list[Request] = []
         self.step_index = 0
         self.preemption_count = 0
-        self.kv_utilization_samples: list[float] = []
-        self.running_batch_sizes: list[int] = []
         self.occupancy_samples: list[CacheOccupancy] = []
         self.run_start_time = 0.0
 
@@ -151,7 +136,7 @@ class InferenceEngine:
         nothing to run and the next arrival is still in the future.
 
         @param max_steps: Safety bound on iterations; exceeding it raises rather than hangs.
-        @return: Run summary as produced by `summarize_run`.
+        @return: Run configuration as produced by `describe_run`.
         """
         self.run_start_time = time.perf_counter()
         while self.waiting or self.running:
@@ -159,7 +144,7 @@ class InferenceEngine:
                 raise RuntimeError(f"exceeded {max_steps} steps with work outstanding")
             self.wait_for_next_arrival()
             self.step()
-        return self.summarize_run()
+        return self.describe_run()
 
     def elapsed_seconds(self) -> float:
         """
@@ -196,8 +181,6 @@ class InferenceEngine:
         self.decode_running_requests()
         self.occupancy_samples.append(self.measure_occupancy())
         self.retire_finished_requests()
-        self.kv_utilization_samples.append(self.allocator.utilization)
-        self.running_batch_sizes.append(len(self.running))
         self.step_index += 1
 
     def admit_waiting_requests(self) -> None:
@@ -222,7 +205,8 @@ class InferenceEngine:
         re-admission after preemption is the recompute cost the policy comparison is about.
         Raises OutOfBlocksError without touching the request if the pool cannot hold it.
 
-        @param request: Waiting request to admit.
+        @param request: Waiting request to admit. On return its `admission_time` precedes
+            the time of its first token, which is what keeps every stored latency positive.
         """
         token_ids = request.cached_token_ids()
         if self.reservation_rule is None:
@@ -232,6 +216,14 @@ class InferenceEngine:
                 self.allocator, reservation_token_count=self.reservation_tokens_for(request)
             )
         slot_indices = block_table.append_tokens(len(token_ids))
+
+        # Stamped here, after the allocation that can still fail and before the forward
+        # pass. Admission is when the request leaves the queue, so queue delay stays pure
+        # waiting and the prefill shows up in the gap to the first token instead. Stamping
+        # it after the forward pass put admission a few microseconds past the first token
+        # and made time-to-first-token negative.
+        request.admission_time = self.elapsed_seconds()
+        request.admission_step = self.step_index
 
         is_recompute = bool(request.generated_token_ids)
         with torch.inference_mode():
@@ -252,8 +244,6 @@ class InferenceEngine:
             request.recomputed_token_count += len(token_ids)
         request.block_table = block_table
         request.state = RequestState.RUNNING
-        request.admission_time = self.elapsed_seconds()
-        request.admission_step = self.step_index
         self.waiting.remove(request)
         self.running.append(request)
 
@@ -307,18 +297,21 @@ class InferenceEngine:
         @return: Occupancy row for this step, in bytes.
         """
         now = self.elapsed_seconds()
-        arrived_block_demands = [
-            self.admission_block_demand(request)
-            for request in self.waiting
-            if request.arrival_time <= now
+        # Only arrived requests are queued. The rest of `self.waiting` has not appeared
+        # yet under the open-loop arrival process, and counting it as queue depth would
+        # report the whole remaining workload as waiting on the first step.
+        queued_requests = [
+            request for request in self.waiting if request.arrival_time <= now
         ]
+        block_demands = [self.admission_block_demand(request) for request in queued_requests]
         return measure_cache_occupancy(
             step_index=self.step_index,
+            elapsed_seconds=now,
             allocator=self.allocator,
             requests_holding_blocks=self.running,
-            waiting_requests=self.waiting,
+            queued_requests=queued_requests,
             bytes_per_entry=self.cache.bytes_per_entry,
-            minimum_pending_block_demand=min(arrived_block_demands, default=None),
+            minimum_pending_block_demand=min(block_demands, default=None),
         )
 
     def retire_finished_requests(self) -> None:
@@ -381,79 +374,68 @@ class InferenceEngine:
         self.running.remove(request)
         self.finished.append(request)
 
-    def collect_request_metrics(self) -> list[dict]:
+    def collect_request_rows(self) -> list[dict]:
         """
-        Builds the per-request rows the benchmark writes to CSV, one per finished request.
+        Builds one row per finished request, holding the raw clock readings and counters for
+        that request. Every latency is a difference between two of these timestamps and is
+        left for the reader to take: nothing here is averaged or ranked.
 
-        @return: Row per request with queue delay, time to first token, inter-token latency
-            statistics and end-to-end time in milliseconds, plus preemption and recomputed
-            token counts.
+        @return: Row per request in request-id order. All times are seconds from the start
+            of the run, on the same clock as the occupancy series.
         """
-        rows = []
-        for request in sorted(self.finished, key=lambda finished: finished.request_id):
-            token_times = request.token_times
-            inter_token_gaps_ms = sorted(
-                (later - earlier) * 1e3
-                for earlier, later in zip(token_times, token_times[1:])
-            )
-            rows.append(
-                {
-                    "policy": self.policy.name,
-                    "num_blocks": self.allocator.num_blocks,
-                    "request_id": request.request_id,
-                    "prompt_length": request.prompt_length,
-                    "generated_tokens": len(request.generated_token_ids),
-                    "arrival_time_s": request.arrival_time,
-                    "queue_delay_ms": (request.admission_time - request.arrival_time) * 1e3,
-                    "time_to_first_token_ms": (token_times[0] - request.arrival_time) * 1e3,
-                    "mean_inter_token_ms": (
-                        sum(inter_token_gaps_ms) / len(inter_token_gaps_ms)
-                        if inter_token_gaps_ms
-                        else 0.0
-                    ),
-                    "p99_inter_token_ms": (
-                        percentile(inter_token_gaps_ms, 0.99) if inter_token_gaps_ms else 0.0
-                    ),
-                    "end_to_end_ms": (request.finish_time - request.arrival_time) * 1e3,
-                    "preemptions": request.preemption_count,
-                    "recomputed_tokens": request.recomputed_token_count,
-                }
-            )
-        return rows
+        return [
+            {
+                "request_id": request.request_id,
+                "prompt_length": request.prompt_length,
+                "max_new_tokens": request.max_new_tokens,
+                "final_write_cursor": request.final_write_cursor,
+                "arrival_time_s": request.arrival_time,
+                "admission_time_s": request.admission_time,
+                "first_token_time_s": request.token_times[0] if request.token_times else None,
+                "finish_time_s": request.finish_time,
+                "admission_step": request.admission_step,
+                "preemptions": request.preemption_count,
+                "recomputed_tokens": request.recomputed_token_count,
+            }
+            for request in sorted(self.finished, key=lambda finished: finished.request_id)
+        ]
 
-    def summarize_run(self) -> dict:
+    def collect_token_rows(self) -> list[dict]:
         """
-        Aggregates the whole run into the single row per configuration that the sweep plots.
+        Builds one row per generated token, which is the raw series every inter-token
+        latency is derived from. Storing the arrival time of each token rather than a mean
+        and a percentile is what lets the gap distribution be recovered later.
 
-        @return: Row with step count, wall time, generated-token throughput, preemption and
-            recompute totals, and mean and peak KV pool utilization.
+        @return: Row per generated token, ordered by request then token index. `token_index`
+            is zero based, so index 0 is the token produced by prefill.
         """
-        generated_tokens = sum(len(request.generated_token_ids) for request in self.finished)
-        wall_seconds = self.elapsed_seconds()
+        return [
+            {
+                "request_id": request.request_id,
+                "token_index": token_index,
+                "token_time_s": token_time,
+            }
+            for request in sorted(self.finished, key=lambda finished: finished.request_id)
+            for token_index, token_time in enumerate(request.token_times)
+        ]
+
+    def describe_run(self) -> dict:
+        """
+        Reports the run's configuration and extent. Holds no measurement that could be
+        derived from the per-step or per-request rows, so that the stored data has exactly
+        one source for every quantity.
+
+        @return: Row with the policy, pool geometry, concurrency cap, how the engine handed
+            out memory, and how far the run got.
+        """
         return {
             "policy": self.policy.name,
             "num_blocks": self.allocator.num_blocks,
             "block_size": self.allocator.block_size,
             "max_batch_size": self.max_batch_size,
-            "requests": len(self.finished),
+            "reservation_rule": (
+                None if self.reservation_rule is None else self.reservation_rule.__name__
+            ),
             "steps": self.step_index,
-            "wall_seconds": wall_seconds,
-            "generated_tokens": generated_tokens,
-            "tokens_per_second": generated_tokens / wall_seconds if wall_seconds else 0.0,
-            "requests_per_second": len(self.finished) / wall_seconds if wall_seconds else 0.0,
-            "preemptions": self.preemption_count,
-            "recomputed_tokens": sum(
-                request.recomputed_token_count for request in self.finished
-            ),
-            "mean_kv_utilization": (
-                sum(self.kv_utilization_samples) / len(self.kv_utilization_samples)
-                if self.kv_utilization_samples
-                else 0.0
-            ),
-            "peak_kv_utilization": max(self.kv_utilization_samples, default=0.0),
-            "mean_running_batch": (
-                sum(self.running_batch_sizes) / len(self.running_batch_sizes)
-                if self.running_batch_sizes
-                else 0.0
-            ),
+            "wall_seconds": self.elapsed_seconds(),
         }

@@ -1,6 +1,8 @@
 """Engine behaviour under memory pressure: every request finishes, nothing leaks, and
 preemption plus recompute changes only timing, never output.
 """
+import time
+
 import torch
 
 from paged_attn.engine.engine import InferenceEngine
@@ -71,7 +73,7 @@ def build_engine(
 def test_every_request_finishes_and_all_blocks_return():
     """A roomy pool runs every request to its token budget and leaves the pool empty."""
     engine = build_engine(num_blocks=64, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
-    summary = engine.run()
+    engine.run()
 
     assert len(engine.finished) == len(PROMPT_LENGTHS)
     assert all(request.state is RequestState.FINISHED for request in engine.finished)
@@ -79,17 +81,18 @@ def test_every_request_finishes_and_all_blocks_return():
         len(request.generated_token_ids) == MAX_NEW_TOKENS for request in engine.finished
     )
     assert engine.allocator.num_free_blocks == engine.allocator.num_blocks
-    assert summary["preemptions"] == 0
-    assert summary["generated_tokens"] == len(PROMPT_LENGTHS) * MAX_NEW_TOKENS
+    assert engine.preemption_count == 0
+    assert len(engine.collect_token_rows()) == len(PROMPT_LENGTHS) * MAX_NEW_TOKENS
 
 
 def test_tight_pool_preempts_and_still_finishes():
     """A pool too small for the whole batch forces preemption without losing requests."""
     engine = build_engine(num_blocks=8, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
-    summary = engine.run()
+    engine.run()
+    request_rows = engine.collect_request_rows()
 
-    assert summary["preemptions"] > 0
-    assert summary["recomputed_tokens"] > 0
+    assert engine.preemption_count > 0
+    assert sum(row["recomputed_tokens"] for row in request_rows) > 0
     assert len(engine.finished) == len(PROMPT_LENGTHS)
     assert engine.allocator.num_free_blocks == engine.allocator.num_blocks
 
@@ -163,14 +166,15 @@ def test_reserving_allocator_runs_every_request_without_preempting():
         policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
         reservation_rule=RESERVATION_RULES["model-maximum"],
     )
-    summary = engine.run()
+    engine.run()
+    request_rows = engine.collect_request_rows()
 
     assert len(engine.finished) == len(PROMPT_LENGTHS)
     assert all(
         len(request.generated_token_ids) == MAX_NEW_TOKENS for request in engine.finished
     )
-    assert summary["preemptions"] == 0
-    assert summary["recomputed_tokens"] == 0
+    assert engine.preemption_count == 0
+    assert sum(row["recomputed_tokens"] for row in request_rows) == 0
     assert engine.allocator.num_free_blocks == engine.allocator.num_blocks
 
 
@@ -200,3 +204,52 @@ def test_reservation_waste_is_visible_before_any_request_finishes():
 
     # Paged waste is bounded by one block per sequence; a model-maximum reservation is not.
     assert mean_internal_fragmentation(reserving) > 10 * mean_internal_fragmentation(paged)
+
+
+def test_stored_rows_are_raw_measurements():
+    """
+    The engine reports clock readings and per-token times, not latencies or percentiles, so
+    every summary stays a query against the stored rows.
+    """
+    engine = build_engine(num_blocks=64, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
+    configuration = engine.run()
+
+    assert set(configuration) == {
+        "policy", "num_blocks", "block_size", "max_batch_size",
+        "reservation_rule", "steps", "wall_seconds",
+    }
+
+    request_row = engine.collect_request_rows()[0]
+    # Timestamps, not durations: a latency is a difference the reader takes.
+    assert request_row["arrival_time_s"] <= request_row["admission_time_s"]
+    assert request_row["admission_time_s"] <= request_row["first_token_time_s"]
+    assert request_row["first_token_time_s"] <= request_row["finish_time_s"]
+    assert not any(key.endswith("_ms") for key in request_row)
+
+    token_rows = engine.collect_token_rows()
+    assert len(token_rows) == len(PROMPT_LENGTHS) * MAX_NEW_TOKENS
+    first_request_times = [
+        row["token_time_s"] for row in token_rows if row["request_id"] == 0
+    ]
+    assert len(first_request_times) == MAX_NEW_TOKENS
+    assert first_request_times == sorted(first_request_times)
+
+
+def test_queue_depth_counts_only_arrived_requests():
+    """
+    A request whose arrival time is still in the future is not queued. Counting the whole
+    waiting list reported the entire remaining workload as queued on the opening step.
+    """
+    engine = build_engine(
+        num_blocks=64,
+        policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
+        arrival_times=[0.0, 0.0, 30.0, 30.0],
+    )
+    # `run` starts this clock; stepping directly leaves it at zero, which would put every
+    # arrival in the past.
+    engine.run_start_time = time.perf_counter()
+    engine.step()
+
+    assert engine.occupancy_samples[0].queued_request_count == 0
+    assert engine.occupancy_samples[0].running_request_count == 2
+    assert len(engine.waiting) == 2

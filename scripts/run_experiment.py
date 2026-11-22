@@ -5,8 +5,11 @@ cell is scheduled by the policy the paper uses -- first-come-first-serve admissi
 last-come first-served preemption -- which is why the policy is not a dimension. Request
 lengths are sampled from a preprocessed trace of a real conversation dataset and arrivals
 are an open-loop Poisson process at a fixed rate, which is how the PagedAttention paper
-drives its serving benchmarks. Every cell writes one summary row, one row per scheduler
-step holding that step's cache state vector, and one row per finished request.
+drives its serving benchmarks. Every cell writes one configuration row, one row per
+scheduler step holding that step's cache state vector, one row per finished request, and
+one row per generated token. Nothing is aggregated on the way in: the database stores the
+measurements at the grain they were taken, and every mean, total and percentile is a query
+against it.
 
 `--quick` shrinks the grid to a single short run for checking the pipeline end to end; the
 same code path with more seeds and pool sizes is the full experiment.
@@ -131,7 +134,7 @@ def run_cell(
     cache,
     cell: ExperimentCell,
     length_pairs: list[tuple[int, int]],
-) -> tuple[dict, list[dict], list[dict]]:
+) -> tuple[dict, list[dict], list[dict], list[dict]]:
     """
     Replays one workload under one policy and pool size. The cache is sized for the largest
     pool in the grid and shared across cells; a smaller allocator leaves its tail blocks
@@ -141,7 +144,8 @@ def run_cell(
     @param cache: Cache with at least `cell.num_blocks` blocks of `cell.block_size` tokens.
     @param cell: Configuration to run.
     @param length_pairs: Trace pairs the workload samples from.
-    @return: Run summary row, per-step occupancy rows, and per-request rows.
+    @return: Run configuration row, per-step occupancy rows, per-request rows, and
+        per-token rows.
     """
     if cell.allocator == "paged":
         allocator = BlockAllocator(num_blocks=cell.num_blocks, block_size=cell.block_size)
@@ -160,11 +164,11 @@ def run_cell(
     for request in build_workload(length_pairs, cell):
         engine.add_request(request)
 
-    summary = engine.run()
+    configuration = engine.run()
     torch.cuda.synchronize()
 
     bytes_per_entry = cache.bytes_per_entry
-    summary.update(
+    configuration.update(
         dataset=cell.dataset,
         allocator=cell.allocator,
         seed=cell.seed,
@@ -174,7 +178,12 @@ def run_cell(
         capacity_bytes=cell.num_blocks * cell.block_size * bytes_per_entry,
         recorded_at=datetime.datetime.now(),
     )
-    return summary, [asdict(sample) for sample in engine.occupancy_samples], engine.collect_request_metrics()
+    return (
+        configuration,
+        [asdict(sample) for sample in engine.occupancy_samples],
+        engine.collect_request_rows(),
+        engine.collect_token_rows(),
+    )
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -263,34 +272,20 @@ def main() -> None:
 
     try:
         for cell in cells:
-            summary, occupancy_rows, request_rows = run_cell(
+            configuration, occupancy_rows, request_rows, token_rows = run_cell(
                 model, cache, cell, length_pairs_by_dataset[cell.dataset]
             )
-            run_id = database.record_run(summary, occupancy_rows, request_rows)
-            # Internal fragmentation is now a level held across a request's life rather
-            # than a one-step spike, so the mean over steps is the comparable figure.
-            mean_internal_fragmentation_mib = (
-                sum(row["internal_fragmentation_bytes"] for row in occupancy_rows)
-                / max(len(occupancy_rows), 1)
-                / 1024**2
+            run_id = database.record_run(
+                configuration, occupancy_rows, request_rows, token_rows
             )
-            mean_token_state_mib = (
-                sum(row["token_state_bytes"] for row in occupancy_rows)
-                / max(len(occupancy_rows), 1)
-                / 1024**2
-            )
-            peak_reserved_mib = max(
-                (row["reserved_bytes"] for row in occupancy_rows), default=0
-            ) / 1024**2
             print(
                 f"{run_id}  {cell.dataset:8s} {cell.allocator:11s} "
                 f"{cell.num_blocks:4d} blocks  seed {cell.seed}  "
-                f"{summary['steps']:5d} steps  "
-                f"{summary['tokens_per_second']:7.1f} tok/s  "
-                f"preempt {summary['preemptions']:3d}  "
-                f"token state {mean_token_state_mib:6.2f} MiB  "
-                f"mean internal frag {mean_internal_fragmentation_mib:7.2f} MiB  "
-                f"peak reserved {peak_reserved_mib:6.2f} MiB"
+                f"{configuration['steps']:5d} steps  "
+                f"{configuration['wall_seconds']:6.1f} s  "
+                f"stored {len(occupancy_rows):5d} step rows  "
+                f"{len(request_rows):3d} request rows  "
+                f"{len(token_rows):6d} token rows"
             )
     finally:
         database.close()

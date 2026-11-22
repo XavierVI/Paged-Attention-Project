@@ -1,4 +1,12 @@
-"""DuckDB store for experiment output: one row per run, one per scheduler step, one per request.
+"""DuckDB store for experiment output: one row per run, per scheduler step, per request, and
+per generated token.
+
+Nothing stored here is aggregated. `runs` holds only configuration, so it carries no
+quantity that could also be computed from the rows beneath it; every measurement lives at
+the finest grain it was taken at, and every mean, total and percentile is a query. That is
+why the per-token series is stored in full rather than as a mean and a p99: a stored
+percentile cannot be re-cut by request, by policy or by time window, and a stored mean
+cannot be re-weighted by step duration.
 
 The per-step occupancy series is the bulk of the data and is always read by group -- mean
 internal fragmentation per policy, occupancy over time for one run -- which is what a
@@ -27,53 +35,61 @@ RUN_COLUMNS = (
     ("max_batch_size", "BIGINT"),
     ("num_requests", "BIGINT"),
     ("request_rate_per_second", "DOUBLE"),
+    ("reservation_rule", "TEXT"),
     ("bytes_per_entry", "BIGINT"),
     ("capacity_bytes", "BIGINT"),
     ("steps", "BIGINT"),
     ("wall_seconds", "DOUBLE"),
-    ("generated_tokens", "BIGINT"),
-    ("tokens_per_second", "DOUBLE"),
-    ("requests_per_second", "DOUBLE"),
-    ("preemptions", "BIGINT"),
-    ("recomputed_tokens", "BIGINT"),
-    ("mean_kv_utilization", "DOUBLE"),
-    ("peak_kv_utilization", "DOUBLE"),
-    ("mean_running_batch", "DOUBLE"),
     ("recorded_at", "TIMESTAMP"),
 )
 
 OCCUPANCY_COLUMNS = (
     ("run_id", "TEXT"),
     ("step_index", "BIGINT"),
+    ("elapsed_seconds", "DOUBLE"),
     ("capacity_bytes", "BIGINT"),
     ("token_state_bytes", "BIGINT"),
     ("internal_fragmentation_bytes", "BIGINT"),
     ("reserved_bytes", "BIGINT"),
     ("external_fragmentation_bytes", "BIGINT"),
     ("free_bytes", "BIGINT"),
+    ("used_blocks", "BIGINT"),
+    ("free_blocks", "BIGINT"),
+    ("minimum_pending_block_demand", "BIGINT"),
     ("running_request_count", "BIGINT"),
-    ("waiting_request_count", "BIGINT"),
+    ("queued_request_count", "BIGINT"),
 )
 
+# Clock readings, not latencies. Queue delay, time to first token and end-to-end time are
+# each a difference between two of these columns and are taken in the query.
 REQUEST_COLUMNS = (
     ("run_id", "TEXT"),
     ("request_id", "BIGINT"),
     ("prompt_length", "BIGINT"),
-    ("generated_tokens", "BIGINT"),
+    ("max_new_tokens", "BIGINT"),
+    ("final_write_cursor", "BIGINT"),
     ("arrival_time_s", "DOUBLE"),
-    ("queue_delay_ms", "DOUBLE"),
-    ("time_to_first_token_ms", "DOUBLE"),
-    ("mean_inter_token_ms", "DOUBLE"),
-    ("p99_inter_token_ms", "DOUBLE"),
-    ("end_to_end_ms", "DOUBLE"),
+    ("admission_time_s", "DOUBLE"),
+    ("first_token_time_s", "DOUBLE"),
+    ("finish_time_s", "DOUBLE"),
+    ("admission_step", "BIGINT"),
     ("preemptions", "BIGINT"),
     ("recomputed_tokens", "BIGINT"),
+)
+
+# One row per generated token: the series every inter-token latency is derived from.
+TOKEN_COLUMNS = (
+    ("run_id", "TEXT"),
+    ("request_id", "BIGINT"),
+    ("token_index", "BIGINT"),
+    ("token_time_s", "DOUBLE"),
 )
 
 TABLE_COLUMNS = {
     "runs": RUN_COLUMNS,
     "occupancy": OCCUPANCY_COLUMNS,
     "requests": REQUEST_COLUMNS,
+    "tokens": TOKEN_COLUMNS,
 }
 
 RUN_IDENTITY_FIELDS = (
@@ -127,14 +143,16 @@ class ExperimentDatabase:
         run_row: dict,
         occupancy_rows: list[dict],
         request_rows: list[dict],
+        token_rows: list[dict],
     ) -> str:
         """
-        Writes one run's three row sets under a single key, in one transaction. Any rows
+        Writes one run's four row sets under a single key, in one transaction. Any rows
         previously stored for the same configuration and seed are deleted first.
 
-        @param run_row: Summary fields for the run; must cover `RUN_IDENTITY_FIELDS`.
-        @param occupancy_rows: Per-step occupancy, one row per scheduler step.
-        @param request_rows: Per-request latency rows, one per finished request.
+        @param run_row: Configuration of the run; must cover `RUN_IDENTITY_FIELDS`.
+        @param occupancy_rows: Per-step cache state, one row per scheduler step.
+        @param request_rows: Per-request clock readings, one row per finished request.
+        @param token_rows: Per-token clock readings, one row per generated token.
         @return: The `run_id` the rows were written under.
         """
         run_id = build_run_id(run_row)
@@ -145,6 +163,7 @@ class ExperimentDatabase:
             self._insert("runs", [{**run_row, "run_id": run_id}])
             self._insert("occupancy", [{**row, "run_id": run_id} for row in occupancy_rows])
             self._insert("requests", [{**row, "run_id": run_id} for row in request_rows])
+            self._insert("tokens", [{**row, "run_id": run_id} for row in token_rows])
             self.connection.execute("COMMIT")
         except Exception:
             self.connection.execute("ROLLBACK")

@@ -25,10 +25,10 @@ The methodology for measuring the number of token states, reserved space, intern
 - $C$: the number of bytes within a KV cache entry.
 - $N$: the number of KV cache entries.
 - $B$: the size of a block (in terms of entries, not bytes).
-- $IF$: internal fragmentation (bytes which will never be used, request state = Finished).
+- $IF$: internal fragmentation (bytes which will never be used).
 - $EF$: external fragmentation.
 - $TS$: bytes used for token states.
-- $Res$: bytes reserved for token states (bytes which may eventually be used, request state = running / waiting).
+- $Res$: bytes reserved for token states (bytes which may eventually be used).
 - $Free$: bytes not used but are large enough to satisfy a request.
 
 For simplicity, let internal fragmentation is defined as the amount of allocated space past the prompt size and the maximum number of tokens to generate. This should be directly measurable and means IF is not state dependent for an allocation.

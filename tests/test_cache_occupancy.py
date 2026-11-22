@@ -86,7 +86,7 @@ def test_categories_partition_the_pool():
         build_paged_request(0, allocator, prompt_length=5, max_new_tokens=8, written_tokens=5),
         build_paged_request(1, allocator, prompt_length=7, max_new_tokens=1, written_tokens=7),
     ]
-    occupancy = measure_cache_occupancy(0, allocator, requests, [], BYTES_PER_ENTRY)
+    occupancy = measure_cache_occupancy(0, 0.0, allocator, requests, [], BYTES_PER_ENTRY)
 
     assert occupancy.capacity_bytes == NUM_BLOCKS * BLOCK_SIZE * BYTES_PER_ENTRY
     assert (
@@ -113,6 +113,7 @@ def test_unwritten_slots_split_at_the_resting_cursor():
     # budget of 8 puts the resting cursor at 12, beyond every slot held.
     growing = measure_cache_occupancy(
         0,
+        0.0,
         allocator,
         [build_paged_request(0, allocator, prompt_length=5, max_new_tokens=8, written_tokens=5)],
         [],
@@ -127,6 +128,7 @@ def test_unwritten_slots_split_at_the_resting_cursor():
     # three slots can never be written.
     done_growing = measure_cache_occupancy(
         0,
+        0.0,
         allocator,
         [build_paged_request(0, allocator, prompt_length=5, max_new_tokens=1, written_tokens=5)],
         [],
@@ -155,7 +157,7 @@ def test_classification_ignores_request_state():
             written_tokens=4,
             state=state,
         )
-        rows.append(measure_cache_occupancy(0, allocator, [request], [], BYTES_PER_ENTRY))
+        rows.append(measure_cache_occupancy(0, 0.0, allocator, [request], [], BYTES_PER_ENTRY))
 
     running, finished = rows
     assert running.internal_fragmentation_bytes == finished.internal_fragmentation_bytes
@@ -182,7 +184,7 @@ def test_reserved_drains_while_internal_fragmentation_holds():
             reservation_token_count=4 * BLOCK_SIZE,
             written_tokens=written_tokens,
         )
-        samples.append(measure_cache_occupancy(0, allocator, [request], [], BYTES_PER_ENTRY))
+        samples.append(measure_cache_occupancy(0, 0.0, allocator, [request], [], BYTES_PER_ENTRY))
 
     early, late = samples
     assert early.reserved_bytes == 3 * BYTES_PER_ENTRY
@@ -195,6 +197,7 @@ def test_fixed_size_pool_reports_no_external_fragmentation():
     allocator = BlockAllocator(num_blocks=NUM_BLOCKS, block_size=BLOCK_SIZE)
     occupancy = measure_cache_occupancy(
         0,
+        0.0,
         allocator,
         [build_paged_request(0, allocator, prompt_length=5, max_new_tokens=8, written_tokens=5)],
         [],
@@ -225,7 +228,7 @@ def test_contiguous_pool_reports_free_space_too_scattered_to_use():
     )
     first.append_tokens(BLOCK_SIZE)
     occupancy = measure_cache_occupancy(
-        0, allocator, [holder], [], BYTES_PER_ENTRY, minimum_pending_block_demand=3
+        0, 0.0, allocator, [holder], [], BYTES_PER_ENTRY, minimum_pending_block_demand=3
     )
 
     # Two free blocks sit in the hole and two at the tail; neither run can hold three.
