@@ -13,6 +13,7 @@ from paged_attn.engine.policies import (
 )
 from paged_attn.engine.request import Request, RequestState
 from paged_attn.kv_cache.block_allocator import BlockAllocator
+from paged_attn.kv_cache.contiguous_allocator import RESERVATION_RULES, BuddyBlockAllocator
 from paged_attn.model.config import ModelConfig
 from paged_attn.model.transformer import PagedTransformer
 
@@ -26,7 +27,9 @@ TINY_CONFIG = ModelConfig(
 )
 
 
-def build_engine(num_blocks, policy, max_batch_size=4, arrival_times=None):
+def build_engine(
+    num_blocks, policy, max_batch_size=4, arrival_times=None, reservation_rule=None
+):
     """
     Builds a tiny engine with one request per entry in `PROMPT_LENGTHS`.
 
@@ -34,13 +37,20 @@ def build_engine(num_blocks, policy, max_batch_size=4, arrival_times=None):
     @param policy: Scheduling policy to run under.
     @param max_batch_size: Concurrency cap.
     @param arrival_times: Arrival time in seconds per request, defaulting to all at zero.
+    @param reservation_rule: Reservation rule for the Orca baselines, which also selects the
+        buddy pool they allocate from. None runs paged allocation.
     @return: Engine with its requests already queued.
     """
     torch.manual_seed(0)
     model = PagedTransformer(TINY_CONFIG).to(DEVICE).to(torch.float32).eval()
     cache = model.new_cache(num_blocks, BLOCK_SIZE, torch.float32, DEVICE)
-    allocator = BlockAllocator(num_blocks=num_blocks, block_size=BLOCK_SIZE)
-    engine = InferenceEngine(model, cache, allocator, policy, max_batch_size)
+    if reservation_rule is None:
+        allocator = BlockAllocator(num_blocks=num_blocks, block_size=BLOCK_SIZE)
+    else:
+        allocator = BuddyBlockAllocator(num_blocks=num_blocks, block_size=BLOCK_SIZE)
+    engine = InferenceEngine(
+        model, cache, allocator, policy, max_batch_size, reservation_rule=reservation_rule
+    )
 
     generator = torch.Generator().manual_seed(1)
     for request_id, prompt_length in enumerate(PROMPT_LENGTHS):
@@ -140,3 +150,53 @@ def test_victim_rules_pick_the_sequences_they_name():
         request.admission_step for request in engine.running
     )
     assert longest.context_length == max(request.context_length for request in engine.running)
+
+
+def test_reserving_allocator_runs_every_request_without_preempting():
+    """
+    An extent covering the whole sequence is taken at admission, so decode never asks the
+    pool for anything and no request is ever a preemption victim. Every extent still has to
+    come back, which is what catches a leak in the contiguous release path.
+    """
+    engine = build_engine(
+        num_blocks=64,
+        policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
+        reservation_rule=RESERVATION_RULES["model-maximum"],
+    )
+    summary = engine.run()
+
+    assert len(engine.finished) == len(PROMPT_LENGTHS)
+    assert all(
+        len(request.generated_token_ids) == MAX_NEW_TOKENS for request in engine.finished
+    )
+    assert summary["preemptions"] == 0
+    assert summary["recomputed_tokens"] == 0
+    assert engine.allocator.num_free_blocks == engine.allocator.num_blocks
+
+
+def test_reservation_waste_is_visible_before_any_request_finishes():
+    """
+    The measurement has to report a reservation's dead space while its request is still
+    running. Reserving the model maximum for a sequence that stops far short of it is the
+    waste the paper attributes to Orca, and paged allocation must show almost none of it.
+    """
+    reserving = build_engine(
+        num_blocks=64,
+        policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED,
+        reservation_rule=RESERVATION_RULES["model-maximum"],
+    )
+    reserving.run()
+    paged = build_engine(num_blocks=64, policy=CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED)
+    paged.run()
+
+    # The opening step has admitted requests but finished none, so a state-keyed rule would
+    # report nothing dead here.
+    assert reserving.occupancy_samples[0].internal_fragmentation_bytes > 0
+    assert paged.occupancy_samples[0].internal_fragmentation_bytes == 0
+
+    def mean_internal_fragmentation(engine):
+        samples = engine.occupancy_samples
+        return sum(sample.internal_fragmentation_bytes for sample in samples) / len(samples)
+
+    # Paged waste is bounded by one block per sequence; a model-maximum reservation is not.
+    assert mean_internal_fragmentation(reserving) > 10 * mean_internal_fragmentation(paged)

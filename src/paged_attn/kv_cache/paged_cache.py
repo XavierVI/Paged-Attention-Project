@@ -56,6 +56,22 @@ class PagedKVCache:
         self.value_slots = self.value_cache.view(flat_shape)
 
     @property
+    def bytes_per_entry(self) -> int:
+        """
+        Bytes one token's keys and values occupy across every layer, the quantity
+        docs/experiments.md calls C. One slot of the cache holds exactly this much.
+
+        @return: Bytes per KV cache entry.
+        """
+        return (
+            2
+            * self.num_layers
+            * self.num_kv_heads
+            * self.head_dim
+            * self.key_cache.element_size()
+        )
+
+    @property
     def total_bytes(self) -> int:
         """
         Memory the cache occupies, counting both the key and the value tensor.

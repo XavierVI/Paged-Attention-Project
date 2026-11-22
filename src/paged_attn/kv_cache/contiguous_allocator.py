@@ -29,20 +29,23 @@ def reservation_tokens_for_request_maximum(prompt_length, max_new_tokens, model_
 
 def reservation_tokens_for_next_power_of_two(prompt_length, max_new_tokens, model_max_length, actual_output_length):
     """
-    Rounds the request maximum up to a power of two, the Orca (Pow2) variant the paper
-    measures as a middle ground between per-request and model-wide reservation.
+    Rounds the output length up to a power of two and adds the prompt, the Orca (Pow2)
+    variant the paper measures as a middle ground between per-request and model-wide
+    reservation. The rounding applies to the output alone, so the reservation over-provisions
+    the generated part by at most 2x: the paper's example reserves 32 output positions for a
+    true output length of 25.
 
     @param prompt_length: Prompt tokens, known at admission.
-    @param max_new_tokens: Generation budget for this request.
-    @param model_max_length: Unused; present so every reservation rule shares one signature.
-    @param actual_output_length: Unused; see above.
-    @return: Reservation size in tokens, a power of two.
+    @param max_new_tokens: Unused; present so every reservation rule shares one signature.
+    @param model_max_length: Unused; see above.
+    @param actual_output_length: Tokens this request will actually generate, which is the
+        quantity the paper assumes is known to within a factor of two.
+    @return: Reservation size in tokens: the prompt plus a power of two.
     """
-    request_maximum = prompt_length + max_new_tokens
-    reservation = 1
-    while reservation < request_maximum:
-        reservation *= 2
-    return reservation
+    output_reservation = 1
+    while output_reservation < actual_output_length:
+        output_reservation *= 2
+    return prompt_length + output_reservation
 
 
 def reservation_tokens_for_model_maximum(prompt_length, max_new_tokens, model_max_length, actual_output_length):
@@ -122,6 +125,17 @@ class ContiguousBlockAllocator:
         @return: Count of reserved blocks.
         """
         return self.num_blocks - self.num_free_blocks
+
+    @property
+    def utilization(self) -> float:
+        """
+        Share of the pool currently inside some reservation. Counts blocks handed out, not
+        blocks written, so for this allocator it runs far ahead of the share holding token
+        state; the occupancy series is what separates the two.
+
+        @return: Reserved blocks divided by pool size, in [0, 1].
+        """
+        return self.num_used_blocks / self.num_blocks
 
     @property
     def largest_free_run_blocks(self) -> int:
@@ -263,6 +277,16 @@ class BuddyBlockAllocator:
             if self._free_extent_starts_by_order[order]:
                 return 1 << order
         return 0
+
+    @property
+    def utilization(self) -> float:
+        """
+        Share of the pool currently granted, including the blocks buddy rounding added
+        beyond what any sequence asked for. Counts blocks handed out, not blocks written.
+
+        @return: Granted blocks divided by pool size, in [0, 1].
+        """
+        return self.num_used_blocks / self.num_blocks
 
     def free_blocks_outside_runs_of(self, minimum_run_blocks: int) -> int:
         """

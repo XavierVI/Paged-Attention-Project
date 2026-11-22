@@ -94,6 +94,8 @@ def test_reservation_rules_match_the_paper_baselines():
         for name, rule in RESERVATION_RULES.items()
     }
     assert sizes["request-maximum"] == 150
-    assert sizes["next-power-of-two"] == 256
+    # Pow2 rounds the output alone to a power of two (20 -> 32) and adds the prompt,
+    # so it over-provisions the generated part by at most 2x, as the paper specifies.
+    assert sizes["next-power-of-two"] == 132
     assert sizes["model-maximum"] == 2048
     assert sizes["oracle"] == 120

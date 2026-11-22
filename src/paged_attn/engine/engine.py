@@ -17,9 +17,11 @@ import time
 
 import torch
 
+from paged_attn.bench.cache_occupancy import CacheOccupancy, measure_cache_occupancy
 from paged_attn.engine.policies import SchedulingPolicy
 from paged_attn.engine.request import Request, RequestState
 from paged_attn.kv_cache.block_allocator import BlockAllocator, BlockTable, OutOfBlocksError
+from paged_attn.kv_cache.contiguous_allocator import ContiguousBlockTable
 from paged_attn.kv_cache.paged_cache import PagedKVCache, build_slot_table
 from paged_attn.model.transformer import DecodeInput, PagedTransformer, PrefillInput
 
@@ -39,8 +41,14 @@ def percentile(sorted_values: list[float], fraction: float) -> float:
 
 class InferenceEngine:
     """
-    Continuous-batching engine over one paged KV cache, parameterized by a scheduling
-    policy. Sampling is greedy, since this measures scheduling rather than output quality.
+    Continuous-batching engine over one KV cache, parameterized by a scheduling policy and
+    by how memory is handed out. Sampling is greedy, since this measures scheduling rather
+    than output quality.
+
+    Without a reservation rule the engine allocates one block at a time from a paged pool.
+    With one it reserves a contiguous extent covering the whole sequence at admission,
+    which is the Orca baseline the paper compares against; the rule decides how much that
+    extent over-provisions.
     """
 
     def __init__(
@@ -50,6 +58,7 @@ class InferenceEngine:
         allocator: BlockAllocator,
         policy: SchedulingPolicy,
         max_batch_size: int,
+        reservation_rule=None,
     ) -> None:
         """
         Wires a model and a block pool to a policy. The cache and allocator must describe
@@ -57,16 +66,22 @@ class InferenceEngine:
 
         @param model: Model to run prefill and decode with.
         @param cache: Paged cache holding every request's keys and values.
-        @param allocator: Allocator renting out that cache's blocks.
+        @param allocator: Allocator renting out that cache's blocks. Must be a
+            `BlockAllocator` when `reservation_rule` is None, and an extent allocator
+            (`ContiguousBlockAllocator` or `BuddyBlockAllocator`) otherwise.
         @param policy: Queue order and preemption rule to schedule by.
         @param max_batch_size: Most requests allowed to run concurrently, which also fixes
             the batch size of the static-batching baseline.
+        @param reservation_rule: One of `RESERVATION_RULES`, sizing the contiguous extent
+            each request reserves at admission. None selects paged allocation, where a
+            sequence grows a block at a time and reserves nothing up front.
         """
         self.model = model
         self.cache = cache
         self.allocator = allocator
         self.policy = policy
         self.max_batch_size = max_batch_size
+        self.reservation_rule = reservation_rule
         self.device = cache.device
 
         self.waiting: list[Request] = []
@@ -76,18 +91,56 @@ class InferenceEngine:
         self.preemption_count = 0
         self.kv_utilization_samples: list[float] = []
         self.running_batch_sizes: list[int] = []
+        self.occupancy_samples: list[CacheOccupancy] = []
         self.run_start_time = 0.0
+
+    def reservation_tokens_for(self, request: Request) -> int:
+        """
+        Sizes the contiguous extent this request reserves at admission under the configured
+        rule. Only meaningful when a reservation rule is set.
+
+        The rule's `actual_output_length` and `max_new_tokens` arguments receive the same
+        value, because this harness replays a trace: a request generates exactly the
+        recorded response length, so the length it will reach is known at arrival. That is
+        what lets the Oracle and Pow2 baselines be computed at all.
+
+        @param request: Request about to be admitted, or still queued.
+        @return: Reservation size in tokens.
+        """
+        return self.reservation_rule(
+            request.prompt_length,
+            request.max_new_tokens,
+            self.model.config.max_position_embeddings,
+            request.max_new_tokens,
+        )
+
+    def admission_block_demand(self, request: Request) -> int:
+        """
+        Blocks this request needs from the pool to be admitted: its whole reservation under
+        a contiguous allocator, or just its prompt under paged allocation, where the rest is
+        allocated block by block as decode proceeds.
+
+        @param request: Request to size.
+        @return: Blocks needed at admission.
+        """
+        tokens_needed = (
+            request.prompt_length
+            if self.reservation_rule is None
+            else self.reservation_tokens_for(request)
+        )
+        return -(-tokens_needed // self.allocator.block_size)
 
     def add_request(self, request: Request) -> None:
         """
         Queues a request, which becomes admissible on the step matching its arrival.
 
-        @param request: Request to enqueue; its prompt must fit the pool on its own.
+        @param request: Request to enqueue; what it needs at admission must fit the pool on
+            its own, or it could never be admitted and the run would not terminate.
         """
-        blocks_for_prompt = -(-request.prompt_length // self.allocator.block_size)
-        if blocks_for_prompt > self.allocator.num_blocks:
+        blocks_needed = self.admission_block_demand(request)
+        if blocks_needed > self.allocator.num_blocks:
             raise ValueError(
-                f"request {request.request_id} needs {blocks_for_prompt} blocks, "
+                f"request {request.request_id} needs {blocks_needed} blocks, "
                 f"pool holds {self.allocator.num_blocks}"
             )
         self.waiting.append(request)
@@ -129,10 +182,20 @@ class InferenceEngine:
             time.sleep(delay)
 
     def step(self) -> None:
-        """Runs one scheduler iteration: admit, then decode one token per running request."""
+        """
+        Runs one scheduler iteration: admit, decode one token per running request, sample the
+        cache state, then release the blocks of whatever finished.
+
+        The occupancy sample sits between decoding and release on purpose. A request that
+        finished on this step still holds its blocks at that point, so the unwritten tail it
+        is never going to use is visible as internal fragmentation; after release those bytes
+        are indistinguishable from free space.
+        """
         if self.policy.admits_continuously or not self.running:
             self.admit_waiting_requests()
         self.decode_running_requests()
+        self.occupancy_samples.append(self.measure_occupancy())
+        self.retire_finished_requests()
         self.kv_utilization_samples.append(self.allocator.utilization)
         self.running_batch_sizes.append(len(self.running))
         self.step_index += 1
@@ -162,7 +225,12 @@ class InferenceEngine:
         @param request: Waiting request to admit.
         """
         token_ids = request.cached_token_ids()
-        block_table = BlockTable(self.allocator)
+        if self.reservation_rule is None:
+            block_table = BlockTable(self.allocator)
+        else:
+            block_table = ContiguousBlockTable(
+                self.allocator, reservation_token_count=self.reservation_tokens_for(request)
+            )
         slot_indices = block_table.append_tokens(len(token_ids))
 
         is_recompute = bool(request.generated_token_ids)
@@ -224,6 +292,37 @@ class InferenceEngine:
             request.generated_token_ids.append(token_id)
             request.token_times.append(now)
 
+        # Marked, not released: the step's occupancy sample has to see these blocks still
+        # held, so release happens after it in `step`.
+        for request in self.running:
+            if request.is_finished:
+                request.state = RequestState.FINISHED
+
+    def measure_occupancy(self) -> CacheOccupancy:
+        """
+        Samples the KV cache state vector for the current step. External fragmentation is
+        measured against the smallest demand actually waiting, which under a contiguous
+        allocator is a whole reservation rather than a prompt.
+
+        @return: Occupancy row for this step, in bytes.
+        """
+        now = self.elapsed_seconds()
+        arrived_block_demands = [
+            self.admission_block_demand(request)
+            for request in self.waiting
+            if request.arrival_time <= now
+        ]
+        return measure_cache_occupancy(
+            step_index=self.step_index,
+            allocator=self.allocator,
+            requests_holding_blocks=self.running,
+            waiting_requests=self.waiting,
+            bytes_per_entry=self.cache.bytes_per_entry,
+            minimum_pending_block_demand=min(arrived_block_demands, default=None),
+        )
+
+    def retire_finished_requests(self) -> None:
+        """Releases the blocks of every request that generated its full token budget."""
         for request in [request for request in self.running if request.is_finished]:
             self.retire_request(request)
 
@@ -232,7 +331,13 @@ class InferenceEngine:
         Frees blocks until this step's growth is satisfiable. Only sequences whose context is
         exactly block-aligned need a new block, so the demand is usually far below the batch
         size; victims are chosen by the policy and go back to the queue to be recomputed.
+
+        A contiguous reservation already covers the whole sequence, so decode never asks the
+        pool for anything and there is nothing to preempt for. Memory pressure there shows
+        up at admission instead, as requests the pool cannot place.
         """
+        if self.reservation_rule is not None:
+            return
         while True:
             blocks_needed = sum(
                 1

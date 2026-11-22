@@ -65,6 +65,22 @@ class Request:
         return 0 if self.block_table is None else self.block_table.num_tokens
 
     @property
+    def final_write_cursor(self) -> int:
+        """
+        Highest number of tokens this request's cache will ever hold, which is where its
+        write cursor comes to rest. One below the total token count because the newest
+        sampled token is written on the following decode step, and after the last step
+        there is no following step.
+
+        Known at arrival, since the trace fixes `max_new_tokens`. Slots at or above this
+        index can never be written, whatever state the request is in, which is what
+        separates internal fragmentation from reserved space.
+
+        @return: Resting value of the write cursor, in tokens.
+        """
+        return self.prompt_length + self.max_new_tokens - 1
+
+    @property
     def is_finished(self) -> bool:
         """
         Whether the request has produced its full token budget.

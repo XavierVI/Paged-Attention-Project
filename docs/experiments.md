@@ -29,13 +29,19 @@ The methodology for measuring the number of token states, reserved space, intern
 - $EF$: external fragmentation.
 - $TS$: bytes used for token states.
 - $Res$: bytes reserved for token states (bytes which may eventually be used, request state = running / waiting).
-- $Free$: bytes not used.
+- $Free$: bytes not used but are large enough to satisfy a request.
 
-For simplicity, let internal fragmentation is defined as the amount of allocated space which is unused for storing token state when the state of the request is finished. This should be directly measurable. If the request is in the waiting / running state, then this same quantity is interpreted as reserved instead.
+For simplicity, let internal fragmentation is defined as the amount of allocated space past the prompt size and the maximum number of tokens to generate. This should be directly measurable and means IF is not state dependent for an allocation.
 
-External fragmentation is the amount of space which is too small to fullfil the request(s) being processed in the current time step. For the contiguous allocators, this is simply a sum of all available blocks which are strictly less than the amount of space requested. The fixed-sized allocators will simply always keep this at zero.
+External fragmentation is the amount of space which is too small to fullfil the request(s) being processed in the current time step. This is aggregated using the smallest pending request. For the contiguous allocators, this is simply a sum of all available blocks which are strictly less than the amount of space requested. The fixed-sized allocators will simply always keep this at zero.
 
-Free space is computed as `(EF - used space) / N`.
+Free space is computed as the following
+
+$$
+
+Free = CN - [IF + Res + TS] = CN - Used space
+
+$$
 
 The token states should be directly measurable by incrementing a counter each time the model stores its token state for a running request.
 
