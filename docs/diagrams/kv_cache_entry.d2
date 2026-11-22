@@ -1,0 +1,89 @@
+# One KV cache entry for TinyLlama 1.1B (22 layers, 4 KV heads, head dim 64, FP16).
+# For Llama 3.2 1B: 16 layers, 8 key heads + 8 value heads per layer -> 32 KB.
+direction: down
+
+classes: {
+  k: {style: {fill: "#EEEDFE"; stroke: "#534AB7"; font-color: "#3C3489"}}
+  v: {style: {fill: "#E1F5EE"; stroke: "#0F6E56"; font-color: "#085041"}}
+}
+
+token: "One KV cache entry = one token"
+
+entry: "KV cache entry (TinyLlama)" {
+  grid-columns: 1
+  grid-gap: 16
+
+  layer0: "Layer 0" {
+    grid-columns: 2
+    grid-gap: 24
+    keys: "Keys: 4 heads × 64 numbers" {
+      grid-columns: 4
+      grid-gap: 6
+      h0: "head 0" {class: k}
+      h1: "head 1" {class: k}
+      h2: "head 2" {class: k}
+      h3: "head 3" {class: k}
+    }
+    values: "Values: 4 heads × 64 numbers" {
+      grid-columns: 4
+      grid-gap: 6
+      h0: "head 0" {class: v}
+      h1: "head 1" {class: v}
+      h2: "head 2" {class: v}
+      h3: "head 3" {class: v}
+    }
+  }
+
+  layer1: "Layer 1" {
+    grid-columns: 2
+    grid-gap: 24
+    keys: "Keys: 4 heads × 64 numbers" {
+      grid-columns: 4
+      grid-gap: 6
+      h0: "head 0" {class: k}
+      h1: "head 1" {class: k}
+      h2: "head 2" {class: k}
+      h3: "head 3" {class: k}
+    }
+    values: "Values: 4 heads × 64 numbers" {
+      grid-columns: 4
+      grid-gap: 6
+      h0: "head 0" {class: v}
+      h1: "head 1" {class: v}
+      h2: "head 2" {class: v}
+      h3: "head 3" {class: v}
+    }
+  }
+
+  dots: "Layers 2 to 20: same layout" {shape: text}
+
+  layer21: "Layer 21" {
+    grid-columns: 2
+    grid-gap: 24
+    keys: "Keys: 4 heads × 64 numbers" {
+      grid-columns: 4
+      grid-gap: 6
+      h0: "head 0" {class: k}
+      h1: "head 1" {class: k}
+      h2: "head 2" {class: k}
+      h3: "head 3" {class: k}
+    }
+    values: "Values: 4 heads × 64 numbers" {
+      grid-columns: 4
+      grid-gap: 6
+      h0: "head 0" {class: v}
+      h1: "head 1" {class: v}
+      h2: "head 2" {class: v}
+      h3: "head 3" {class: v}
+    }
+  }
+}
+
+total: |md
+  **Per layer:** (4 + 4) heads × 64 = 512 numbers
+
+  **Whole entry:** 512 × 22 layers = 11,264 numbers × 2 bytes ≈ 22 KB
+|
+
+token -> entry
+entry -> total

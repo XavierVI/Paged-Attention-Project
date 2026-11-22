@@ -1,0 +1,69 @@
+# Where each KV accounting band is read from, and at which instant.
+direction: down
+
+snapshot: "Snapshot instant: end of InferenceEngine.step()\nafter decode and retirement, before the next admission" {
+  style.fill: "#f4f4f4"
+  style.stroke: "#666666"
+}
+
+residents: "Resident requests R (holding blocks)" {
+  style.fill: "#f2fff2"
+
+  table: "block_table, one per request r" {
+    written: "num_tokens\n= w_r"
+    reserved: "reservation_token_count\n= rho_r\n(paged: defined as w_r)"
+    held: "num_slots\n= h_r, multiple of B"
+  }
+  chain: "w_r <= rho_r <= h_r" {
+    style.fill: "#ffffff"
+  }
+  table.written -> chain
+  table.reserved -> chain
+  table.held -> chain
+}
+
+waiting: "Waiting requests W (holding none, includes preempted)" {
+  style.fill: "#fff7e6"
+  demand: "k_r = ceil(rho_r / B)\nblocks needed to admit r\n(buddy rounds k_r up internally)"
+}
+
+pool: "Allocator" {
+  style.fill: "#eef6ff"
+  used: "num_used_blocks"
+  runs: "free_blocks_outside_runs_of(k_r)\npaged: 0 for every k_r\nfirst fit: short adjacent runs\nbuddy: free extents below the order"
+}
+
+bands: "Four bands, exact partition of the N*B slots" {
+  style.fill: "#fdeef6"
+  grid-rows: 1
+  w: "Written\nsum w_r"
+  r: "Reserved\nsum (rho_r - w_r)"
+  i: "Internal\nsum (h_r - rho_r)"
+  f: "Free\n(N - used) * B"
+}
+
+external: "External = mean over W of\nfree_blocks_outside_runs_of(k_r) * B\n\nNot a band: it depends on who is asking.\nIt subdivides Free, per waiting request." {
+  style.fill: "#fff7e6"
+  style.stroke: "#cc8800"
+}
+
+check: "Assertion on every snapshot:\nsum h_r == num_used_blocks * B\n\nThe only non-definitional part of the identity.\nCatches a block granted but unrecorded,\nfreed twice, or leaked with its block table." {
+  style.fill: "#ffecec"
+  style.stroke: "#cc4444"
+}
+
+snapshot -> residents.table
+snapshot -> waiting.demand
+snapshot -> pool.used
+
+residents.chain -> bands.w
+residents.chain -> bands.r
+residents.chain -> bands.i
+pool.used -> bands.f
+
+waiting.demand -> pool.runs: "one query per waiting request"
+pool.runs -> external
+external -> bands.f: "splits Free into\nUsable / Unusable"
+
+residents.chain -> check: "sum h_r"
+pool.used -> check: "used blocks"
