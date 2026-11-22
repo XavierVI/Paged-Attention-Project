@@ -1,23 +1,28 @@
-# paged-attn
+# Paged Attention Class Project
+This repository reproduces memory fragmentation results from PagedAttention ([Kwon et al., SOSP '23](https://arxiv.org/abs/2309.06180)). , using our own Llama-style transformer. The goal is to **measure** the tradeoffs: what paging buys in memory, and what it costs in kernel latency.
 
-Reproducing PagedAttention ([Kwon et al., SOSP '23](https://arxiv.org/abs/2309.06180)) from scratch on a single RTX 5060 Ti (16 GB, Blackwell sm_120, ~448 GB/s), using our own Llama-style transformer. The goal is to **measure** the tradeoffs: what paging buys in memory, and what it costs in kernel latency.
 
-## Setup
+## Environment Setup
+The environment is managed by pixi. 
 
 ```bash
-pixi install
-pixi run check-env   # confirms torch sees sm_120, SDPA runs, nvcc present
-pixi run test
+pixi install                # install dependencies
+pixi run check-env          # torch sees sm_120, SDPA runs, nvcc present
+pixi run test               # 18 tests
+pixi run demo               # single-batch paged generation, throughput
+pixi run bench-scheduling   # policy x KV budget sweep -> results/*.csv
 ```
 
-Stack: Python 3.12, torch (cu134 wheels, which include sm_120), Triton, conda-forge `cuda-nvcc` 13.4 for custom kernels. On a machine without the NVIDIA driver, `CONDA_OVERRIDE_CUDA=13.4 pixi install` gets past the virtual-package check.
+Torch comes from the `cu134` wheel index, because those wheels ship `sm_120` kernels for Blackwell. `cuda-nvcc` and `cuda-cudart-dev` are pinned to the same CUDA minor (13.4) as the wheels so `torch.utils.cpp_extension` does not flag a version mismatch when compiling custom kernels. `[tool.pixi.system-requirements] cuda = "13.0"` is the minimum driver CUDA the environment demands.
 
-## Layout
+
+## Repository Layout
+The repository is laid out as the following.
 
 ```
 src/paged_attn/
-  model/      our transformer (RMSNorm, RoPE, SwiGLU, GQA) + configs
-  kv_cache/   contiguous baseline vs block-table paged cache, block allocator
+  model/      transformers (RMSNorm, RoPE, SwiGLU, GQA) + configs
+  kv_cache/   allocators and block tables
   kernels/    reference / contiguous / paged decode attention (Triton, maybe CUDA)
   bench/      timing (CUDA events, percentiles) and memory helpers
 benchmarks/   one script per experiment, writes CSV to results/
@@ -25,8 +30,11 @@ scripts/      env checks, plotting
 tests/        correctness: kernels vs reference, model vs HF logits
 ```
 
+See [archtecture.md](./docs/architecture.md) for more information.
+
+
 ## Models
-This project uses a custom transformer with a similar shape as Llama models. Each forward pass on these models is takes roughly 22 KiB to 32 KiB of memory in the KV cache.
+This project uses custom transformers with a similar shape as Llama models. Both models are decoder-only LMs with [grouped-query attention (GQA)](https://machinelearningmastery.com/a-gentle-introduction-to-multi-head-attention-and-grouped-query-attention/). Each forward pass on these models is takes roughly 22 KiB to 32 KiB of memory in the KV cache. This is computed as `KV bytes per token = 2 × L × G × d × b`, where `L` is the number of layers, `G` is the number of KV heads, `d` is the head dimension, `b` is the number of bytes per number (such as 2 for FP16).
 
 | model | weights (fp16) | KV cache memory / token |
 |---|---|---|
@@ -37,15 +45,4 @@ The models only have random weights and are never trained. Real weights (via saf
 
 
 ## Experiments
-The experiments test different policies for request scheduling and KV caching.
-
-| # | Question | What we measure | Paper ref |
-|---|---|---|---|
-| 1 | How much KV memory does contiguous max-length reservation waste? | % of allocated KV bytes holding real tokens; split into reserved / internal / external fragmentation, on a synthetic length distribution | Fig 2 |
-| 2 | What does indirection cost at the kernel level? | Paged vs contiguous decode attention latency over context length × batch × block size; achieved GB/s as a fraction of 448 GB/s peak | Fig 18a |
-| 3 | Which block size is best? | Kernel latency vs fragmentation vs end-to-end throughput for block sizes 1–256 | Fig 18b |
-| 4 | Does it translate to throughput? | Max concurrent batch and tokens/s at a fixed KV memory budget, with continuous batching | Evaluation (throughput) |
-| 5 | How much does sharing save? | KV memory with copy-on-write blocks for parallel sampling / beam search vs no sharing | Evaluation (sampling / beam search) |
-| 6 | (stretch) Swap vs recompute on preemption | Latency of each path vs block size | Fig 19 |
-
-Decode attention is memory-bound, so for #2 the main metric is effective bandwidth (`bytes of KV read / kernel time`) rather than FLOPs.
+See [experiments documentation](./docs/experiments.md).
