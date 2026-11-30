@@ -26,6 +26,7 @@ import duckdb
 
 RUN_COLUMNS = (
     ("run_id", "TEXT"),
+    ("model", "TEXT"),
     ("dataset", "TEXT"),
     ("policy", "TEXT"),
     ("allocator", "TEXT"),
@@ -93,6 +94,7 @@ TABLE_COLUMNS = {
 }
 
 RUN_IDENTITY_FIELDS = (
+    "model",
     "dataset",
     "policy",
     "allocator",
@@ -137,6 +139,11 @@ class ExperimentDatabase:
         for table_name, columns in TABLE_COLUMNS.items():
             column_definitions = ", ".join(f"{name} {sql_type}" for name, sql_type in columns)
             self.connection.execute(f"CREATE TABLE IF NOT EXISTS {table_name} ({column_definitions})")
+            # Databases written before a column existed gain it here, with NULL in old rows.
+            for name, sql_type in columns:
+                self.connection.execute(
+                    f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {name} {sql_type}"
+                )
 
     def record_run(
         self,

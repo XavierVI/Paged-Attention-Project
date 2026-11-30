@@ -1,23 +1,33 @@
 """Runs the KV cache occupancy experiment and records it to DuckDB.
 
-One cell of the experiment is a (dataset, allocator, pool size, seed) combination. Every
-cell is scheduled by the policy the paper uses -- first-come-first-serve admission,
-last-come first-served preemption -- which is why the policy is not a dimension. Request
-lengths are sampled from a preprocessed trace of a real conversation dataset and arrivals
-are an open-loop Poisson process at a fixed rate, which is how the PagedAttention paper
-drives its serving benchmarks. Every cell writes one configuration row, one row per
-scheduler step holding that step's cache state vector, one row per finished request, and
-one row per generated token. Nothing is aggregated on the way in: the database stores the
-measurements at the grain they were taken, and every mean, total and percentile is a query
-against it.
+One cell of the experiment is a (model, dataset, allocator, block size, pool capacity,
+request rate, maximum batch size, seed) combination. Every cell is scheduled by the policy the paper uses -- first-come-first-serve
+admission, last-come first-served preemption -- which is why the policy is not a dimension.
+Request lengths are sampled from a preprocessed trace of a real conversation dataset and
+arrivals are an open-loop Poisson process, which is how the PagedAttention paper drives its
+serving benchmarks.
 
-`--quick` shrinks the grid to a single short run for checking the pipeline end to end; the
-same code path with more seeds and pool sizes is the full experiment.
+The target of this experiment is the memory breakdown alone: how the KV cache splits into
+token state, reserved space, internal fragmentation and external fragmentation under paged
+versus contiguous allocation. That breakdown is only meaningful in a *full* cache. Offered
+load is therefore set above what the engine can serve, so the pool stays saturated and the
+queue stays backed up for the body of the run; latency under that load is meaningless and
+is not the question here. Per-request and per-token rows are still stored, because the
+database stores every measurement at the grain it was taken, but nothing in this script
+reads them.
+
+Pool capacity is configured in tokens rather than blocks so that sweeping block size holds
+the memory budget fixed. Sweeping blocks instead would change capacity and block
+granularity together, and the two effects could not be separated.
+
+`--quick` shrinks the grid to one short saturated run for checking the pipeline end to end;
+the same code path with more seeds, block sizes and capacities is the full experiment.
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import datetime
 import itertools
 import pathlib
@@ -32,7 +42,7 @@ from paged_attn.engine.policies import CONTINUOUS_FCFS_LAST_COME_FIRST_SERVED
 from paged_attn.engine.request import Request
 from paged_attn.kv_cache.block_allocator import BlockAllocator
 from paged_attn.kv_cache.contiguous_allocator import RESERVATION_RULES, BuddyBlockAllocator
-from paged_attn.model.config import TINYLLAMA_1B
+from paged_attn.model.config import LLAMA32_1B, TINYLLAMA_1B
 from paged_attn.model.transformer import PagedTransformer
 
 # The trace tail runs to hundreds of thousands of tokens. The floor drops degenerate turns
@@ -45,6 +55,16 @@ DATASET_TRACE_PATHS = {
     "alpaca": pathlib.Path("data/alpaca_lengths.csv"),
 }
 DTYPE = torch.float16
+
+# Both models are served with TinyLlama's 2048-token context. Llama-3.2's native 131072-token
+# window would make the orca-max reservation 16x the whole pool, so no request could ever be
+# admitted; capping it, as a server's maximum-context setting does, keeps orca-max comparable
+# across models. The longest trace sequence (1024 prompt + 512 output) still fits.
+SERVING_CONTEXT_TOKENS = 2048
+MODEL_CONFIGS = {
+    name: dataclasses.replace(config, max_position_embeddings=SERVING_CONTEXT_TOKENS)
+    for name, config in {"tinyllama-1.1b": TINYLLAMA_1B, "llama-3.2-1b": LLAMA32_1B}.items()
+}
 
 # The paper's three Orca baselines differ only in how much space they reserve for the
 # output, and all three are assumed to use buddy allocation (PagedAttention section 6.1).
@@ -62,15 +82,26 @@ ALLOCATOR_MODES = ("paged", *RESERVING_BASELINES)
 class ExperimentCell:
     """One run of the experiment: the workload, the memory budget, and the seed to draw with."""
 
+    model: str
     dataset: str
     allocator: str
-    num_blocks: int
+    pool_tokens: int
     block_size: int
     max_batch_size: int
     num_requests: int
     request_rate_per_second: float
     maximum_output_tokens: int
     seed: int
+
+    @property
+    def num_blocks(self) -> int:
+        """
+        Blocks the pool holds at this cell's granularity. Capacity is configured in tokens,
+        so a coarser block means proportionally fewer blocks and the same memory budget.
+
+        @return: Pool size in blocks.
+        """
+        return self.pool_tokens // self.block_size
 
 
 def load_length_pairs(path: pathlib.Path, maximum_output_tokens: int) -> list[tuple[int, int]]:
@@ -105,7 +136,8 @@ def build_workload(
     affect memory or time.
 
     @param length_pairs: Trace pairs to sample from.
-    @param cell: Run being built; fixes the request count, arrival rate, and seed.
+    @param cell: Run being built; fixes the model vocabulary, request count, arrival rate,
+        and seed.
     @return: Requests in arrival order, arrival times in seconds from run start.
     """
     sampler = random.Random(cell.seed)
@@ -116,7 +148,7 @@ def build_workload(
         prompt_length, output_length = sampler.choice(length_pairs)
         arrival_time += sampler.expovariate(cell.request_rate_per_second)
         prompt_token_ids = torch.randint(
-            0, TINYLLAMA_1B.vocab_size, (prompt_length,), generator=token_generator
+            0, MODEL_CONFIGS[cell.model].vocab_size, (prompt_length,), generator=token_generator
         ).tolist()
         requests.append(
             Request(
@@ -169,6 +201,7 @@ def run_cell(
 
     bytes_per_entry = cache.bytes_per_entry
     configuration.update(
+        model=cell.model,
         dataset=cell.dataset,
         allocator=cell.allocator,
         seed=cell.seed,
@@ -196,6 +229,7 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=pathlib.Path, default=pathlib.Path("results/experiments.duckdb"))
     parser.add_argument("--quick", action="store_true", help="one short run, for checking the pipeline")
+    parser.add_argument("--models", nargs="+", choices=sorted(MODEL_CONFIGS))
     parser.add_argument("--datasets", nargs="+", choices=sorted(DATASET_TRACE_PATHS))
     parser.add_argument(
         "--allocators",
@@ -203,31 +237,47 @@ def parse_arguments() -> argparse.Namespace:
         choices=ALLOCATOR_MODES,
         help="paged allocation and/or the Orca reservation baselines to compare it against",
     )
-    parser.add_argument("--pool-sizes", nargs="+", type=int, help="KV pool sizes in blocks")
+    parser.add_argument(
+        "--pool-tokens",
+        nargs="+",
+        type=int,
+        help="KV pool capacities in tokens; each must be a power of two times the block "
+        "size, since the buddy allocator halves its pool to reach every order",
+    )
+    parser.add_argument(
+        "--block-sizes", nargs="+", type=int, help="tokens per block, the paged granularity"
+    )
     parser.add_argument("--seeds", nargs="+", type=int)
     parser.add_argument("--requests", type=int, help="requests offered per run")
-    parser.add_argument("--rate", type=float, help="arrival rate in requests per second")
+    parser.add_argument("--rates", nargs="+", type=float, help="arrival rates in requests per second")
     parser.add_argument("--max-output-tokens", type=int)
-    parser.add_argument("--block-size", type=int, default=16)
-    parser.add_argument("--max-batch-size", type=int, default=8)
+    parser.add_argument(
+        "--max-batch-sizes", nargs="+", type=int, help="caps on concurrently running requests"
+    )
     arguments = parser.parse_args()
 
     quick_defaults = {
+        "models": ["tinyllama-1.1b"],
         "datasets": ["sharegpt"],
         "allocators": ["paged", "orca-max"],
-        "pool_sizes": [128],
+        "pool_tokens": [8192],
+        "block_sizes": [16],
         "seeds": [0],
-        "requests": 4,
-        "rate": 4.0,
-        "max_output_tokens": 64,
+        "requests": 32,
+        "rates": [32.0],
+        "max_batch_sizes": [128],
+        "max_output_tokens": 128,
     }
     full_defaults = {
+        "models": sorted(MODEL_CONFIGS),
         "datasets": sorted(DATASET_TRACE_PATHS),
         "allocators": list(ALLOCATOR_MODES),
-        "pool_sizes": [128, 256, 512],
+        "pool_tokens": [8192],
+        "block_sizes": [16],
         "seeds": [0, 1, 2],
-        "requests": 16,
-        "rate": 4.0,
+        "requests": 512,
+        "rates": [32.0, 64.0, 128.0],
+        "max_batch_sizes": [64, 128, 256],
         "max_output_tokens": 512,
     }
     defaults = quick_defaults if arguments.quick else full_defaults
@@ -240,28 +290,39 @@ def parse_arguments() -> argparse.Namespace:
 def main() -> None:
     """Runs every cell of the grid and records each one to the database as it completes."""
     arguments = parse_arguments()
-    cells = [
-        ExperimentCell(
-            dataset=dataset,
-            allocator=allocator,
-            num_blocks=num_blocks,
-            block_size=arguments.block_size,
-            max_batch_size=arguments.max_batch_size,
-            num_requests=arguments.requests,
-            request_rate_per_second=arguments.rate,
-            maximum_output_tokens=arguments.max_output_tokens,
-            seed=seed,
-        )
-        for dataset, allocator, num_blocks, seed in itertools.product(
-            arguments.datasets, arguments.allocators, arguments.pool_sizes, arguments.seeds
-        )
-    ]
+    # Model then block size lead the sort so each model is built once and every cell sharing
+    # a granularity runs against one cache allocation; rebuilding either per cell would
+    # reallocate gigabytes for nothing.
+    cells = sorted(
+        (
+            ExperimentCell(
+                model=model_name,
+                dataset=dataset,
+                allocator=allocator,
+                pool_tokens=pool_tokens,
+                block_size=block_size,
+                max_batch_size=max_batch_size,
+                num_requests=arguments.requests,
+                request_rate_per_second=rate,
+                maximum_output_tokens=arguments.max_output_tokens,
+                seed=seed,
+            )
+            for model_name, dataset, allocator, block_size, pool_tokens, rate, max_batch_size, seed
+            in itertools.product(
+                arguments.models,
+                arguments.datasets,
+                arguments.allocators,
+                arguments.block_sizes,
+                arguments.pool_tokens,
+                arguments.rates,
+                arguments.max_batch_sizes,
+                arguments.seeds,
+            )
+        ),
+        key=lambda cell: (cell.model, cell.block_size),
+    )
 
     device = torch.device("cuda")
-    torch.manual_seed(0)
-    with device:
-        model = PagedTransformer(TINYLLAMA_1B).to(DTYPE).eval()
-    cache = model.new_cache(max(arguments.pool_sizes), arguments.block_size, DTYPE, device)
 
     length_pairs_by_dataset = {
         dataset: load_length_pairs(DATASET_TRACE_PATHS[dataset], arguments.max_output_tokens)
@@ -270,8 +331,30 @@ def main() -> None:
     database = ExperimentDatabase(arguments.database)
     print(f"{len(cells)} cells -> {arguments.database}")
 
+    model = None
+    cache = None
+    loaded_model_name = None
+    cached_block_size = None
     try:
         for cell in cells:
+            if cell.model != loaded_model_name:
+                # Drop the previous model and its cache before building the next, so two
+                # models never hold GPU memory at once.
+                model = cache = None
+                torch.cuda.empty_cache()
+                torch.manual_seed(0)
+                with device:
+                    model = PagedTransformer(MODEL_CONFIGS[cell.model]).to(DTYPE).eval()
+                loaded_model_name = cell.model
+                cached_block_size = None
+            if cell.block_size != cached_block_size:
+                cache = model.new_cache(
+                    max(arguments.pool_tokens) // cell.block_size,
+                    cell.block_size,
+                    DTYPE,
+                    device,
+                )
+                cached_block_size = cell.block_size
             configuration, occupancy_rows, request_rows, token_rows = run_cell(
                 model, cache, cell, length_pairs_by_dataset[cell.dataset]
             )
@@ -279,13 +362,15 @@ def main() -> None:
                 configuration, occupancy_rows, request_rows, token_rows
             )
             print(
-                f"{run_id}  {cell.dataset:8s} {cell.allocator:11s} "
-                f"{cell.num_blocks:4d} blocks  seed {cell.seed}  "
-                f"{configuration['steps']:5d} steps  "
-                f"{configuration['wall_seconds']:6.1f} s  "
-                f"stored {len(occupancy_rows):5d} step rows  "
-                f"{len(request_rows):3d} request rows  "
-                f"{len(token_rows):6d} token rows"
+                f"{run_id}  {cell.model:14s} {cell.dataset:8s} {cell.allocator:11s} "
+                f"{cell.pool_tokens:6d} tok / {cell.block_size:3d} per block  "
+                f"rate {cell.request_rate_per_second:5.1f}  batch {cell.max_batch_size:3d}  "
+                f"seed {cell.seed}  "
+                f"{configuration['steps']:6d} steps  "
+                f"{configuration['wall_seconds']:7.1f} s  "
+                f"stored {len(occupancy_rows):6d} step rows  "
+                f"{len(request_rows):4d} request rows  "
+                f"{len(token_rows):7d} token rows"
             )
     finally:
         database.close()

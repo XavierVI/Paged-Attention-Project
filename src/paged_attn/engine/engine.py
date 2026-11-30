@@ -194,10 +194,32 @@ class InferenceEngine:
         for request in self.policy.order_waiting_requests(arrived_requests):
             if len(self.running) >= self.max_batch_size:
                 return
+            if not self.admission_leaves_room_to_decode(request):
+                return
             try:
                 self.prefill_request(request)
             except OutOfBlocksError:
                 return
+
+    def admission_leaves_room_to_decode(self, request: Request) -> bool:
+        """
+        Decides whether admitting this request would leave the pool able to grow every
+        running sequence by one block on the next step. Filling the pool to the last block
+        instead makes the engine thrash: decode immediately preempts to find room, the
+        freed blocks let the victim straight back in on the following step because its
+        arrival time still puts it at the head of the queue, and the cycle repeats. A
+        saturated 256-request trace preempted over a million times without this check.
+
+        A contiguous reservation already covers its sequence's whole length, so decode
+        never asks the pool for anything and no headroom is needed.
+
+        @param request: Request the scheduler is considering admitting.
+        @return: True if admission is safe, False if it would consume the decode headroom.
+        """
+        if self.reservation_rule is not None:
+            return True
+        blocks_left = self.allocator.num_free_blocks - self.admission_block_demand(request)
+        return blocks_left >= len(self.running) + 1
 
     def prefill_request(self, request: Request) -> None:
         """
