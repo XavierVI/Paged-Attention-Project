@@ -23,6 +23,16 @@ import hashlib
 import pathlib
 
 import duckdb
+import pyarrow
+
+# Arrow type for each SQL type used above, so a batch is built with the table's exact schema
+# instead of whatever Arrow would infer from the first values it sees.
+ARROW_TYPES = {
+    "TEXT": pyarrow.string(),
+    "BIGINT": pyarrow.int64(),
+    "DOUBLE": pyarrow.float64(),
+    "TIMESTAMP": pyarrow.timestamp("us"),
+}
 
 RUN_COLUMNS = (
     ("run_id", "TEXT"),
@@ -179,19 +189,27 @@ class ExperimentDatabase:
 
     def _insert(self, table_name: str, rows: list[dict]) -> None:
         """
-        Inserts rows into one table, filling any column the caller omitted with NULL.
+        Inserts rows into one table as a single Arrow batch, filling any column the caller
+        omitted with NULL. A row-at-a-time `executemany` took minutes per run on the token table.
 
         @param table_name: Target table, a key of `TABLE_COLUMNS`.
         @param rows: Rows to insert; extra keys are ignored.
         """
         if not rows:
             return
-        column_names = [name for name, _ in TABLE_COLUMNS[table_name]]
-        placeholders = ", ".join("?" for _ in column_names)
-        self.connection.executemany(
-            f"INSERT INTO {table_name} ({', '.join(column_names)}) VALUES ({placeholders})",
-            [[row.get(name) for name in column_names] for row in rows],
+        columns = TABLE_COLUMNS[table_name]
+        batch = pyarrow.table(
+            {name: [row.get(name) for row in rows] for name, _ in columns},
+            schema=pyarrow.schema([(name, ARROW_TYPES[sql_type]) for name, sql_type in columns]),
         )
+        column_list = ", ".join(name for name, _ in columns)
+        self.connection.register("pending_batch", batch)
+        try:
+            self.connection.execute(
+                f"INSERT INTO {table_name} ({column_list}) SELECT {column_list} FROM pending_batch"
+            )
+        finally:
+            self.connection.unregister("pending_batch")
 
     def close(self) -> None:
         """Closes the connection, releasing the file lock."""
