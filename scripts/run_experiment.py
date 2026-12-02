@@ -269,15 +269,15 @@ def parse_arguments() -> argparse.Namespace:
         "max_output_tokens": 128,
     }
     full_defaults = {
-        "models": sorted(MODEL_CONFIGS),
-        "datasets": sorted(DATASET_TRACE_PATHS),
+        "models": ["tinyllama-1.1b", "llama-3.2-1b"],
+        "datasets": ["sharegpt", "alpaca"],
         "allocators": list(ALLOCATOR_MODES),
-        "pool_tokens": [8192],
+        "pool_tokens": [16_384],
         "block_sizes": [16],
         "seeds": [0, 1, 2],
-        "requests": 512,
-        "rates": [32.0, 64.0, 128.0],
-        "max_batch_sizes": [64, 128, 256],
+        "requests": 256,
+        "rates": [8.0, 128.0],
+        "max_batch_sizes": [32, 128],
         "max_output_tokens": 512,
     }
     defaults = quick_defaults if arguments.quick else full_defaults
@@ -336,7 +336,10 @@ def main() -> None:
     loaded_model_name = None
     cached_block_size = None
     try:
-        for cell in cells:
+        print("="*80)
+        for i, cell in enumerate(cells):
+            print("-"*80)
+            print(f"Running {i+1} / {len(cells)}")
             if cell.model != loaded_model_name:
                 # Drop the previous model and its cache before building the next, so two
                 # models never hold GPU memory at once.
@@ -375,6 +378,7 @@ def main() -> None:
     finally:
         database.close()
     print(f"wrote {arguments.database}")
+    print("="*80)
 
 
 if __name__ == "__main__":
