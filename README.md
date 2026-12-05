@@ -3,7 +3,7 @@ This repository reproduces memory fragmentation results from PagedAttention ([Kw
 
 
 ## Environment Setup
-The environment is managed by pixi. 
+The environment is managed by [pixi](https://pixi.prefix.dev/latest/).
 
 ```bash
 pixi install                # install dependencies
@@ -14,6 +14,19 @@ pixi run bench-scheduling   # policy x KV budget sweep -> results/*.csv
 ```
 
 Torch comes from the `cu134` wheel index, because those wheels ship `sm_120` kernels for Blackwell. `cuda-nvcc` and `cuda-cudart-dev` are pinned to the same CUDA minor (13.4) as the wheels so `torch.utils.cpp_extension` does not flag a version mismatch when compiling custom kernels. `[tool.pixi.system-requirements] cuda = "13.0"` is the minimum driver CUDA the environment demands.
+
+
+## Reproducing Results
+The results in the final report can be reproduced using the following commands. The first command fetches ShareGPT and Alpaca.
+
+```bash
+pixi run bash scripts/fetch_traces.sh
+pixi run python scripts/run_experiment.py --database results/results_a.duckdb --datasets sharegpt --rates 4 16 --max-batch-sizes 512 --requests 512
+pixi run python scripts/run_experiment.py --database results/results_b.duckdb --datasets alpaca --rates 32 128 --max-batch-sizes 512 --requests 2048
+
+```
+
+The figures are generated in `analysis/report.ipynb`. Be sure to set the database path in the first cell.
 
 
 ## Repository Layout

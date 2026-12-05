@@ -269,15 +269,15 @@ def parse_arguments() -> argparse.Namespace:
         "max_output_tokens": 128,
     }
     full_defaults = {
-        "models": ["tinyllama-1.1b", "llama-3.2-1b"],
+        "models": ["tinyllama-1.1b"],
         "datasets": ["sharegpt", "alpaca"],
         "allocators": list(ALLOCATOR_MODES),
         "pool_tokens": [16_384],
         "block_sizes": [16],
         "seeds": [0, 1, 2],
         "requests": 256,
-        "rates": [8.0, 128.0],
-        "max_batch_sizes": [32, 128],
+        "rates": [32.0, 128.0],
+        "max_batch_sizes": [16, 256],
         "max_output_tokens": 512,
     }
     defaults = quick_defaults if arguments.quick else full_defaults
