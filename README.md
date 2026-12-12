@@ -26,7 +26,7 @@ pixi run python scripts/run_experiment.py --database results/results_b.duckdb --
 
 ```
 
-The figures are generated in `analysis/report.ipynb`. Be sure to set the database path in the first cell.
+The figures are generated in `analysis/report.ipynb`. Be sure to set the database path in the first cell. The relative paths to the data used to generate the figures in the final report are `"../results/exp_05_a.duckdb"` and `"../results/exp_05_b.duckdb"`. The first contains the experimental data for ShareGPT and the later for Alpaca. This data has also been committed to the repo.
 
 
 ## Repository Layout
